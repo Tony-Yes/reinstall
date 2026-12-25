@@ -2179,7 +2179,15 @@ EOF
         )
     fi
     if [ "$enable_fail2ban" = 1 ]; then
-        nix_fail2ban='services.fail2ban.enable = true;'
+        nix_fail2ban=$(
+            cat <<EOF
+services.fail2ban = {
+  enable = true;
+  daemonSettings.Definition.allowipv6 = "auto";
+  jails.sshd.settings.port = "${ssh_port:-22}";
+};
+EOF
+        )
     fi
     if [ -s /configs/user_cmd.sh ]; then
         cp /configs/user_cmd.sh /os/etc/nixos/reinstall-user-cmd.sh

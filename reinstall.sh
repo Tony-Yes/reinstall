@@ -5207,6 +5207,7 @@ init_bootloader_facts() {
             efi_dir=$(get_maybe_efi_dirs_in_linux | head -1)
             target_cfg=$efi_dir/EFI/reinstall/grub.cfg
         else
+            find_main_disk
             local_bootloader_type=$(get_local_bootloader_type)
             info "local bootloader: $local_bootloader_type"
             case "$local_bootloader_type" in
