@@ -6,8 +6,8 @@
 # alpine 默认没有 bash，因此 shebang 用 sh，再 exec 切换到 bash
 
 set -eE
-confhome=https://raw.githubusercontent.com/bin456789/reinstall/main
-confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main
+confhome=https://raw.githubusercontent.com/Tony-Yes/reinstall/main
+confhome_cn=
 # confhome_cn=https://www.ghproxy.cc/https://raw.githubusercontent.com/bin456789/reinstall/main
 
 # 国内软件源镜像主机，可用 --mirror 覆盖
@@ -128,8 +128,16 @@ Usage: $reinstall_____ anolis      7|8|23
                        [--dns         DNS]        (comma or space separated, applies to install env and final system)
                        [--mirror      HOST]       (china mirror host, always used, e.g. mirrors.sjtug.sjtu.edu.cn)
                        [--no-cloud-kernel]         (only for Debian/Ubuntu/Alpine/openSUSE)
+                       [--timezone    ZONE]        (default: keep host timezone, else IP lookup, else Asia/Tokyo)
+                       [--bbr]                     (enable BBR + fq + mtu probing)
+                       [--swap        MB]          (create persistent /swapfile in MB)
+                       [--fail2ban]                (install & enable fail2ban for SSH; off by default)
+                       [--cmd         COMMAND]     (run once on first boot after network is online)
+                       [--fs          FS]          (ext4|xfs|btrfs, for Debian/Ubuntu/Alpine/Arch/NixOS)
+                       [--raid        LEVEL]       (0|1|5|6|10, for Debian/Ubuntu/Alpine/Arch/NixOS)
+                       [--raid-disks  DISKS]       (comma-separated disks, e.g. sda,sdb)
 
-       Manual:         https://github.com/bin456789/reinstall
+       Manual:         https://github.com/Tony-Yes/reinstall
 
 EOF
     exit 1
@@ -3919,7 +3927,8 @@ build_extra_cmdline() {
     # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/lib/debian-installer-startup.d/S02module-params?ref_type=heads
     for key in confhome hold force_boot_mode force_cn cloud_image no_cloud_kernel main_disk \
         force_old_windows_setup no_auto_drivers no_lockout_threshold \
-        elts deb_mirror \
+        elts deb_mirror raid raid_disks root_fs \
+        user_timezone enable_bbr user_swap enable_fail2ban \
         username ssh_port rdp_port web_port web_path allow_ping hostname dns; do
         value=${!key}
         if [ -n "$value" ]; then
@@ -4241,6 +4250,17 @@ scsi-modules-$kver-di
 $(get_function change_priority)
 EOF
 
+    if [ -n "$raid" ]; then
+        sed -i '/^partman-md$/d' $net_retriever
+    fi
+    if [ "$root_fs" = btrfs ]; then
+        sed -i '/^partman-btrfs$/d' $net_retriever
+    fi
+    if [ "$root_fs" = xfs ]; then
+        sed -i '/^partman-xfs$/d' $net_retriever
+        sed -i "/^xfs-modules-$kver-di$/d" $net_retriever
+    fi
+
     # https://github.com/linuxhw/LsPCI?tab=readme-ov-file#storageata-pci
     # https://debian.pkgs.org/12/debian-main-amd64/linux-image-6.1.0-18-cloud-amd64_6.1.76-1_amd64.deb.html
     # https://deb.debian.org/debian/pool/main/l/linux-signed-amd64/
@@ -4337,6 +4357,16 @@ EOF
     # 因此改成在这里下载
     curl -LO "$confhome/get-xda.sh"
     curl -LO "$confhome/ttys.sh"
+    local script_dir
+    script_dir=$(dirname "$(readlink -f "$0")")
+    for helper in raid-clean.sh raid-efi-sync.sh; do
+        if [ -f "$script_dir/$helper" ]; then
+            cp -f "$script_dir/$helper" "$helper"
+        else
+            curl -LO "$confhome/$helper"
+        fi
+        chmod +x "$helper"
+    done
     if [ -n "$frpc_config" ]; then
         curl -LO "$confhome/get-frpc-url.sh"
         curl -LO "$confhome/frpc.service"
@@ -4876,6 +4906,10 @@ This script is outdated, please download reinstall.sh again.
     if [ -n "$frpc_config" ]; then
         cat "$frpc_config" >$initrd_dir/configs/frpc.conf
     fi
+    if [ -n "$user_cmd" ]; then
+        printf '%s\n' "$user_cmd" >$initrd_dir/configs/user_cmd.sh
+        chmod +x $initrd_dir/configs/user_cmd.sh
+    fi
 
     # 收集 cloud-data 打包进 initrd
     if [ -n "$cloud_data" ]; then
@@ -5326,6 +5360,11 @@ ssh-key:|public-key:
 hostname:
 dns:
 mirror:
+timezone:
+bbr
+swap:
+fail2ban
+cmd:
 ssh-port:
 web-port:|http-port:
 frpc-conf:|frpc-config:
@@ -5339,6 +5378,9 @@ img:               debian ubuntu centos almalinux rocky fedora redhat oracle ano
 installer          debian ubuntu centos almalinux rocky fedora kali
 no-cloud-kernel    debian ubuntu kali alpine opensuse
 minimal            ubuntu
+fs:                debian ubuntu alpine arch nixos
+raid:              debian ubuntu alpine arch nixos
+raid-disks:        debian ubuntu alpine arch nixos
 EOF
         if [ -n "$distro" ]; then
             grep -w "$distro"
@@ -5738,6 +5780,38 @@ EOF
         is_hostname_valid "$hostname" || error_and_exit "Invalid $1 value: $2"
         shift 2
         ;;
+    --timezone)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        tz_val=$(printf "%s" "$2" | trim)
+        grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz_val" ||
+            error_and_exit "Invalid $1 value: $2"
+        user_timezone=$tz_val
+        shift 2
+        ;;
+    --bbr)
+        enable_bbr=1
+        shift
+        ;;
+    --swap)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        if [ "$2" = 0 ]; then
+            unset user_swap
+        elif grep -Eq '^[1-9][0-9]*$' <<<"$2"; then
+            user_swap=$2
+        else
+            error_and_exit "Invalid $1 value: $2 (expected positive integer MB or 0)"
+        fi
+        shift 2
+        ;;
+    --fail2ban)
+        enable_fail2ban=1
+        shift
+        ;;
+    --cmd)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        user_cmd=$2
+        shift 2
+        ;;
     --dns)
         [ -n "$2" ] || error_and_exit "Need value for $1"
         dns=$(printf "%s" "$2" | tr ',' ' ' | trim)
@@ -5813,6 +5887,36 @@ EOF
         if ! [ -b "/dev/$xda" ]; then
             error_and_exit "Can't not find Disk $2."
         fi
+        shift 2
+        ;;
+    --fs)
+        case "$2" in
+        ext4 | xfs | btrfs) root_fs=$2 ;;
+        *) error_and_exit "Invalid $1 value: $2 (expected ext4|xfs|btrfs)" ;;
+        esac
+        shift 2
+        ;;
+    --raid)
+        case "$2" in
+        0 | 1 | 5 | 6 | 10) raid=$2 ;;
+        *) error_and_exit "Invalid $1 value: $2 (expected 0|1|5|6|10)" ;;
+        esac
+        shift 2
+        ;;
+    --raid-disks)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        norm_disks=""
+        for d in $(printf '%s' "$2" | tr ',' ' '); do
+            d=${d##/dev/}
+            d=$(printf '%s' "$d" | trim)
+            [ -n "$d" ] || continue
+            case ",$norm_disks," in
+            *,"$d",*) error_and_exit "Duplicate disk in $1: $d" ;;
+            esac
+            [ -z "$norm_disks" ] && norm_disks=$d || norm_disks="$norm_disks,$d"
+        done
+        [ -n "$norm_disks" ] || error_and_exit "Invalid $1 value: $2"
+        raid_disks=$norm_disks
         shift 2
         ;;
     --img)
@@ -5914,11 +6018,134 @@ redhat | centos | almalinux | rocky | fedora | ubuntu)
     ;;
 esac
 
+validate_raid_fs_opts() {
+    root_fs=${root_fs:-ext4}
+    case "$root_fs" in
+    ext4 | xfs | btrfs) ;;
+    *) error_and_exit "Invalid --fs value: $root_fs" ;;
+    esac
+
+    if [ -n "$raid_disks" ] && [ -z "$raid" ]; then
+        error_and_exit "--raid-disks requires --raid"
+    fi
+
+    if [ "$distro" = debian ] && is_use_cloud_image &&
+        { [ -n "$raid" ] || [ "$root_fs" != ext4 ]; }; then
+        error_and_exit "Debian --raid/--fs does not support --ci; remove --ci to use netboot installer."
+    fi
+
+    if [ "$distro" = ubuntu ] && ! is_use_cloud_image &&
+        { [ -n "$raid" ] || [ "$root_fs" != ext4 ]; }; then
+        error_and_exit "Ubuntu --raid/--fs requires default cloud-image mode; remove --installer."
+    fi
+
+    if [ -n "$raid" ]; then
+        local min_disks
+        case "$raid" in
+        0 | 1) min_disks=2 ;;
+        5) min_disks=3 ;;
+        6 | 10) min_disks=4 ;;
+        *) error_and_exit "Invalid --raid value: $raid" ;;
+        esac
+
+        if ! is_in_windows; then
+            local found_disks=0 d
+            if [ -n "$raid_disks" ]; then
+                for d in $(printf '%s' "$raid_disks" | tr ',' ' '); do
+                    if [ ! -e "/sys/block/$d" ]; then
+                        error_and_exit "RAID disk not found: /dev/$d"
+                    fi
+                    found_disks=$((found_disks + 1))
+                done
+            else
+                for d in /sys/block/*; do
+                    [ -d "$d" ] || continue
+                    local name=${d##*/}
+                    case "$name" in
+                    loop* | sr* | nbd* | md* | dm-* | ram* | zram*) continue ;;
+                    esac
+                    [ "$(cat "$d/ro" 2>/dev/null || echo 1)" = 0 ] || continue
+                    [ "$(cat "$d/size" 2>/dev/null || echo 0)" -gt 0 ] || continue
+                    found_disks=$((found_disks + 1))
+                done
+            fi
+            if [ "$found_disks" -lt "$min_disks" ]; then
+                error_and_exit "RAID $raid requires at least $min_disks disks, found $found_disks."
+            fi
+        fi
+
+        if [ "$distro" = debian ] || [ "$distro" = alpine ]; then
+            no_cloud_kernel=1
+        fi
+    fi
+}
+
 # 中科大镜像对自动化下载随机返回 403，云镜像安装会直接失败，提前拒绝
 # （传统安装走 apt 正常，不在限制范围）
 if is_use_cloud_image && [ "$cn_mirror" = mirrors.ustc.edu.cn ]; then
     error_and_exit "中科大镜像不支持云镜像下载（随机返回 403），请换一个镜像或去掉 --mirror"
 fi
+
+resolve_default_hostname() {
+    [ -z "$hostname" ] || return 0
+    local cur_host=""
+    if is_in_windows; then
+        cur_host=$(hostname 2>/dev/null || true)
+        [ -n "$cur_host" ] || cur_host=$COMPUTERNAME
+    else
+        cur_host=$(hostname 2>/dev/null || true)
+        [ -n "$cur_host" ] || cur_host=$(cat /etc/hostname 2>/dev/null || true)
+    fi
+    cur_host=$(printf '%s' "$cur_host" | tr -d '\r' | trim)
+    if [ -n "$cur_host" ] && is_hostname_valid "$cur_host"; then
+        hostname=$cur_host
+    fi
+}
+
+resolve_default_timezone() {
+    [ -z "$user_timezone" ] || return 0
+    local tz="" raw=""
+    if ! is_in_windows; then
+        [ -f /etc/timezone ] && tz=$(head -n1 /etc/timezone 2>/dev/null | tr -d '\r' | trim)
+        if [ -z "$tz" ] && [ -e /etc/localtime ]; then
+            raw=$(readlink -f /etc/localtime 2>/dev/null || true)
+            case "$raw" in
+            */zoneinfo/*) tz=${raw#*/zoneinfo/} ;;
+            esac
+        fi
+        if [ -z "$tz" ] && command -v timedatectl >/dev/null 2>&1; then
+            tz=$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '\r' | trim)
+        fi
+        if [ -n "$tz" ] && grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+            user_timezone=$tz
+            return 0
+        fi
+    fi
+    tz=$(curl -fsS --connect-timeout 3 -m 5 "https://ipapi.co/timezone" 2>/dev/null | tr -d '\r' | trim || true)
+    if ! grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+        raw=$(curl -fsS --connect-timeout 3 -m 5 "https://ipwho.is/" 2>/dev/null || true)
+        tz=$(printf '%s' "$raw" | sed -nE 's/.*"timezone"[[:space:]]*:[[:space:]]*\{[^}]*"id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
+        [ -n "$tz" ] || tz=$(printf '%s' "$raw" | sed -nE 's/.*"timezone"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
+    fi
+    if ! grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+        raw=$(curl -fsS --connect-timeout 3 -m 5 "https://worldtimeapi.org/api/ip" 2>/dev/null || true)
+        tz=$(printf '%s' "$raw" | sed -nE 's/.*"timezone"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
+    fi
+    if grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+        user_timezone=$tz
+    else
+        user_timezone=Asia/Tokyo
+    fi
+}
+
+validate_raid_fs_opts
+case "$distro" in
+dd | windows | netboot.xyz | talos | reset) ;;
+*)
+    resolve_default_hostname
+    resolve_default_timezone
+    ;;
+esac
 
 # 检查内存
 # 会用到 wmic，因此要在设置国内 confhome 后使用

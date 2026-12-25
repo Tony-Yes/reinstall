@@ -1,0 +1,126 @@
+#!/bin/sh
+# Sync primary UEFI ESP to all secondary RAID member disks and register NVRAM entries.
+# Usage: raid-efi-sync.sh <target_root> <efi_rel_dir> <label_prefix> <disk1> <disk2> [...]
+
+set -u
+
+[ -d /sys/firmware/efi ] || exit 0
+[ "$#" -ge 5 ] || exit 0
+
+target_root=$1
+efi_rel=$2
+label_prefix=$3
+shift 3
+primary_disk=${1##*/}
+shift
+
+efi_src="${target_root%/}/${efi_rel#/}"
+[ -d "$efi_src" ] || { echo "raid-efi-sync.sh: missing $efi_src" >&2; exit 0; }
+
+find_esp_part() {
+    d=$1
+    if command -v lsblk >/dev/null 2>&1; then
+        p=$(lsblk -rno NAME,PARTTYPE "/dev/$d" 2>/dev/null |
+            awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')
+        if [ -n "$p" ] && [ -b "/dev/$p" ]; then
+            echo "/dev/$p"
+            return 0
+        fi
+    fi
+    case "$d" in
+        *[0-9]) p="/dev/${d}p1" ;;
+        *) p="/dev/${d}1" ;;
+    esac
+    [ -b "$p" ] && { echo "$p"; return 0; }
+    return 1
+}
+
+run_efibootmgr() {
+    if command -v efibootmgr >/dev/null 2>&1; then
+        efibootmgr "$@"
+    elif [ "$target_root" != "/" ] && [ -d "$target_root/usr" ]; then
+        chroot "$target_root" efibootmgr "$@"
+    else
+        return 1
+    fi
+}
+
+mkfs_vfat() {
+    if command -v mkfs.vfat >/dev/null 2>&1; then
+        mkfs.vfat -F 32 "$1"
+    elif command -v mkfs.fat >/dev/null 2>&1; then
+        mkfs.fat -F 32 "$1"
+    elif [ "$target_root" != "/" ]; then
+        chroot "$target_root" mkfs.vfat -F 32 "$1"
+    else
+        return 1
+    fi
+}
+
+detect_efi_loader() {
+    for rel in \
+        "EFI/$label_prefix/shimx64.efi" \
+        "EFI/$label_prefix/grubx64.efi" \
+        "EFI/$label_prefix/grubaa64.efi" \
+        "EFI/BOOT/BOOTX64.EFI" \
+        "EFI/boot/bootx64.efi" \
+        "EFI/BOOT/BOOTAA64.EFI" \
+        "EFI/boot/bootaa64.efi"; do
+        if [ -f "$efi_src/$rel" ]; then
+            printf '\\%s' "$(echo "$rel" | tr '/' '\\')"
+            return 0
+        fi
+    done
+    return 1
+}
+
+loader=$(detect_efi_loader || true)
+primary_bootnum=""
+if run_efibootmgr >/dev/null 2>&1; then
+    primary_bootnum=$(run_efibootmgr | awk -v lbl="$label_prefix" '
+        /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
+            name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+            if (tolower(name) == tolower(lbl)) { print substr($1, 5, 4); exit }
+        }')
+fi
+
+mnt_tmp=/tmp/raid-efi-sync-mnt
+mkdir -p "$mnt_tmp"
+
+for sec in "$@"; do
+    sec_disk=${sec##*/}
+    esp_dev=$(find_esp_part "$sec_disk" || true)
+    [ -n "$esp_dev" ] || { echo "raid-efi-sync.sh: no ESP on /dev/$sec_disk" >&2; continue; }
+    umount "$esp_dev" 2>/dev/null || true
+    mkfs_vfat "$esp_dev" >/dev/null 2>&1 || continue
+    if mount "$esp_dev" "$mnt_tmp" 2>/dev/null; then
+        cp -a "$efi_src/." "$mnt_tmp/"
+        sync
+        umount "$mnt_tmp" 2>/dev/null || true
+    fi
+    if [ -n "$loader" ] && run_efibootmgr >/dev/null 2>&1; then
+        sec_label="${label_prefix}-${sec_disk}"
+        part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
+        for old_num in $(run_efibootmgr | awk -v lbl="$sec_label" '
+            /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
+                name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+                if (tolower(name) == tolower(lbl)) print substr($1, 5, 4)
+            }'); do
+            run_efibootmgr -b "$old_num" -B >/dev/null 2>&1 || true
+        done
+        run_efibootmgr -c -d "/dev/$sec_disk" -p "$part_num" -L "$sec_label" -l "$loader" >/dev/null 2>&1 || true
+    fi
+done
+
+rmdir "$mnt_tmp" 2>/dev/null || true
+
+if [ -n "$primary_bootnum" ] && run_efibootmgr >/dev/null 2>&1; then
+    cur_order=$(run_efibootmgr | awk -F': ' '/^BootOrder:/{print $2; exit}' | tr -d ' \r')
+    if [ -n "$cur_order" ]; then
+        rest=$(echo "$cur_order" | tr ',' '\n' | grep -vi "^${primary_bootnum}$" | awk 'NF{s=(s?s","$1:$1)}END{print s}')
+        [ -n "$rest" ] && new_order="${primary_bootnum},${rest}" || new_order="$primary_bootnum"
+        run_efibootmgr -o "$new_order" >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

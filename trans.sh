@@ -604,6 +604,8 @@ extract_env_from_cmdline() {
     ssh_port=${ssh_port:-22}
     rdp_port=${rdp_port:-3389}
     web_port=${web_port:-80}
+    root_fs=${root_fs:-ext4}
+    user_timezone=${user_timezone:-Etc/UTC}
 }
 
 ensure_service_started() {
@@ -1161,6 +1163,10 @@ grep_efi_index() {
 # 添加 bootx64.efi 到最后的话，会进入 EFI Shell
 # 因此添加到最前面
 add_default_efi_to_nvram() {
+    if is_use_raid; then
+        info "preserve RAID EFI boot entries"
+        return 0
+    fi
     info "add default EFI to nvram"
 
     apk add lsblk efibootmgr
@@ -1665,6 +1671,9 @@ install_alpine() {
         # 预先加载需要的模块
         if rc-service -q modloop status; then
             modules="ext4 vfat nls_utf8 nls_cp437"
+            [ "$root_fs" = xfs ] && modules="$modules xfs"
+            [ "$root_fs" = btrfs ] && modules="$modules btrfs"
+            is_use_raid && modules="$modules md_mod raid0 raid1 raid456 raid10"
             for mod in $modules; do
                 modprobe $mod
             done
@@ -1681,7 +1690,7 @@ install_alpine() {
     # bios机器用 setup-disk 自动分区会有 boot 分区
     # 因此手动分区安装
     create_part
-    mount_part_basic_layout /os /os/boot/efi ext4
+    mount_part_basic_layout /os /os/boot/efi "$root_fs"
 
     # 创建 swap
     if $hack_lowram; then
@@ -1817,7 +1826,7 @@ install_alpine() {
 
     # 安装其他部件
     chroot /os setup-keymap us us
-    chroot /os setup-timezone -i Etc/UTC
+    chroot /os setup-timezone -i "${user_timezone:-Etc/UTC}"
     # 默认是 busybox ntp
     printf '\n' | chroot /os setup-ntp || true
 
@@ -1854,11 +1863,46 @@ install_alpine() {
 
     # 3.19 或以上，非 efi 需要手动安装 grub
     if ! is_efi; then
-        chroot /os grub-install --target=i386-pc /dev/$xda
+        if is_use_raid; then
+            for d in $(get_raid_disks); do
+                chroot /os grub-install --target=i386-pc "/dev/$d"
+            done
+        else
+            chroot /os grub-install --target=i386-pc /dev/$xda
+        fi
+    fi
+
+    # 安装文件系统/RAID 工具并更新 initramfs
+    if [ "$root_fs" = xfs ]; then
+        chroot /os apk add xfsprogs
+    elif [ "$root_fs" = btrfs ]; then
+        chroot /os apk add btrfs-progs
+    fi
+    if is_use_raid; then
+        chroot /os apk add mdadm
+        mdadm --detail --scan >/os/etc/mdadm.conf
+        chroot /os rc-update add mdraid boot
+    fi
+    if is_use_raid || [ "$root_fs" != ext4 ]; then
+        if [ -f /os/etc/mkinitfs/mkinitfs.conf ]; then
+            local mkfeats=""
+            is_use_raid && mkfeats="raid"
+            [ "$root_fs" != ext4 ] && mkfeats="$mkfeats $root_fs"
+            for feat in $mkfeats; do
+                grep -Eq "features=\".*\b${feat}\b" /os/etc/mkinitfs/mkinitfs.conf ||
+                    sed -i "/features=\"/s/\"$/ ${feat}\"/" /os/etc/mkinitfs/mkinitfs.conf
+            done
+            for kdir in /os/lib/modules/*-*; do
+                [ -d "$kdir" ] && chroot /os mkinitfs -k "$(basename "$kdir")"
+            done
+        fi
     fi
 
     # efi grub 添加 fwsetup 条目
     chroot /os update-grub
+    if is_efi && is_use_raid; then
+        sync_raid_efi_trans /os boot/efi alpine
+    fi
 
     # 是否保留 swap
     if [ -e /os/swapfile ]; then
@@ -1870,6 +1914,11 @@ install_alpine() {
             rm /os/swapfile
         fi
     fi
+
+    apply_bbr /os
+    apply_fail2ban /os
+    apply_user_cmd /os
+    apply_persistent_swap /os
 }
 
 get_cpu_vendor() {
@@ -2061,18 +2110,79 @@ install_nixos() {
     show_nixos_config
 
     # 修改 configuration.nix
+    local nix_swraid=""
     if is_efi; then
         nix_bootloader="boot.loader.efi.efiSysMountPoint = \"/efi\";"
+    elif is_use_raid; then
+        nix_bootloader="boot.loader.grub.devices = [ $(get_raid_disks | tr ' ' '\n' | sed 's|^|/dev/|' | quote_word | tr '\n' ' ')];"
     else
         nix_bootloader="boot.loader.grub.device = \"/dev/$xda\";"
+    fi
+    if is_use_raid; then
+        local md_conf
+        md_conf=$(mdadm --detail --scan 2>/dev/null || true)
+        nix_swraid=$(
+            cat <<EOF
+boot.swraid = {
+  enable = true;
+  mdadmConf = ''
+$md_conf
+  '';
+};
+EOF
+        )
     fi
 
     if is_in_china; then
         nix_substituters="nix.settings.substituters = lib.mkForce [ \"$mirror/store\" ];"
     fi
 
-    if [ -e /os/swapfile ] && $keep_swap; then
+    if [ -n "$user_swap" ] && [ "$user_swap" -gt 0 ] 2>/dev/null; then
+        if [ -e /os/swapfile ] && [ "$swap_size" != "$user_swap" ]; then
+            swapoff /os/swapfile 2>/dev/null || true
+            rm -f /os/swapfile
+        fi
+        nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $user_swap; } ];"
+    elif [ -e /os/swapfile ] && $keep_swap; then
         nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $swap_size; } ];"
+    fi
+
+    local nix_timezone="time.timeZone = \"${user_timezone:-Etc/UTC}\";"
+    local nix_bbr="" nix_fail2ban="" nix_user_cmd=""
+    if [ "$enable_bbr" = 1 ]; then
+        nix_bbr=$(
+            cat <<'EOF'
+boot.kernel.sysctl = {
+  "net.core.default_qdisc" = "fq";
+  "net.ipv4.tcp_congestion_control" = "bbr";
+  "net.ipv4.tcp_mtu_probing" = 1;
+  "net.ipv4.tcp_slow_start_after_idle" = 0;
+};
+EOF
+        )
+    fi
+    if [ "$enable_fail2ban" = 1 ]; then
+        nix_fail2ban='services.fail2ban.enable = true;'
+    fi
+    if [ -s /configs/user_cmd.sh ]; then
+        cp /configs/user_cmd.sh /os/etc/nixos/reinstall-user-cmd.sh
+        chmod 700 /os/etc/nixos/reinstall-user-cmd.sh
+        nix_user_cmd=$(
+            cat <<'EOF'
+systemd.services.reinstall-user-cmd = {
+  description = "Run reinstall.sh user command once";
+  after = [ "network-online.target" ];
+  wants = [ "network-online.target" ];
+  wantedBy = [ "multi-user.target" ];
+  unitConfig.ConditionPathExists = "!/var/lib/reinstall-user-cmd.done";
+  serviceConfig = {
+    Type = "oneshot";
+    RemainAfterExit = true;
+    ExecStart = "/bin/sh -c '/bin/sh /etc/nixos/reinstall-user-cmd.sh && mkdir -p /var/lib && touch /var/lib/reinstall-user-cmd.done'";
+  };
+};
+EOF
+        )
     fi
 
     # keys
@@ -2202,7 +2312,12 @@ EOF
     del_empty_lines <<EOF | add_space 2 | add_newline both | insert_into_file /os/etc/nixos/configuration.nix before "networking.hostName" -F
 ############### Add by reinstall.sh ###############
 $nix_bootloader
+$nix_swraid
 $nix_hostname
+$nix_timezone
+$nix_bbr
+$nix_fail2ban
+$nix_user_cmd
 $nix_swap
 $nix_substituters
 boot.kernelParams = [ $(get_ttys console= | quote_word) ];
@@ -2230,7 +2345,9 @@ EOF
         xen_blkfront xen_scsifront \
         hv_storvsc pci_hyperv \
         vmw_pvscsi \
-        mptspi; do
+        mptspi \
+        md_mod raid0 raid1 raid456 raid10 \
+        btrfs xfs; do
         if [ -d /sys/module/$mod ] && ! echo "$olds" | grep -wq "$mod"; then
             echo "Adding modules: $mod"
             alls="$alls $mod"
@@ -2256,6 +2373,10 @@ EOF
 
     # 安装系统
     nixos-install --root /os --no-root-passwd -j $threads
+
+    if is_efi && is_use_raid; then
+        sync_raid_efi_trans /os efi nixos
+    fi
 
     # 设置密码
     if ! is_need_set_ssh_keys; then
@@ -2429,23 +2550,142 @@ apply_user_dns_for_dhcp_client() {
     fi
 }
 
+apply_timezone() {
+    local os_dir=$1
+    local tz=${user_timezone:-Etc/UTC}
+    if is_have_cmd_on_disk "$os_dir" systemd-firstboot; then
+        if chroot "$os_dir" systemd-firstboot --help | grep -wq '\--force'; then
+            chroot "$os_dir" systemd-firstboot --timezone="$tz" --force
+        else
+            chroot "$os_dir" systemd-firstboot --timezone="$tz"
+        fi
+    elif [ -f "$os_dir/usr/share/zoneinfo/$tz" ]; then
+        ln -sf "/usr/share/zoneinfo/$tz" "$os_dir/etc/localtime"
+        echo "$tz" >"$os_dir/etc/timezone"
+    fi
+}
+
+apply_bbr() {
+    local os_dir=$1
+    [ "$enable_bbr" = 1 ] || return 0
+    mkdir -p "$os_dir/etc/sysctl.d"
+    cat >"$os_dir/etc/sysctl.d/99-bbr.conf" <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+EOF
+    if [ -f "$os_dir/etc/alpine-release" ]; then
+        chroot "$os_dir" rc-update add sysctl boot || true
+    fi
+}
+
+apply_persistent_swap() {
+    local os_dir=$1
+    [ -n "$user_swap" ] && [ "$user_swap" -gt 0 ] 2>/dev/null || return 0
+    local swapfile="$os_dir/swapfile"
+    local target_fs
+    target_fs=$(df -T "$os_dir" 2>/dev/null | awk 'NR==2{print $2}')
+    [ -n "$target_fs" ] || target_fs=$root_fs
+    swapoff "$swapfile" 2>/dev/null || true
+    rm -f "$swapfile"
+    if [ "$target_fs" = btrfs ] && command -v btrfs >/dev/null 2>&1 &&
+        btrfs filesystem mkswapfile --size "${user_swap}m" "$swapfile" 2>/dev/null; then
+        chmod 0600 "$swapfile"
+    else
+        truncate -s 0 "$swapfile" 2>/dev/null || : >"$swapfile"
+        chattr +C "$swapfile" 2>/dev/null || true
+        if [ "$target_fs" = btrfs ]; then
+            dd if=/dev/zero of="$swapfile" bs=1M count="$user_swap" conv=fsync 2>/dev/null
+        else
+            fallocate -l "${user_swap}M" "$swapfile" 2>/dev/null ||
+                dd if=/dev/zero of="$swapfile" bs=1M count="$user_swap" 2>/dev/null
+        fi
+        chmod 0600 "$swapfile"
+        mkswap "$swapfile"
+    fi
+    grep -qs '^/swapfile ' "$os_dir/etc/fstab" || echo '/swapfile none swap sw 0 0' >>"$os_dir/etc/fstab"
+    if [ -f "$os_dir/etc/alpine-release" ]; then
+        chroot "$os_dir" rc-update add swap boot || true
+    fi
+}
+
+apply_fail2ban() {
+    local os_dir=$1
+    [ "$enable_fail2ban" = 1 ] || return 0
+    local port=${ssh_port:-22}
+    if [ -f "$os_dir/etc/alpine-release" ]; then
+        chroot "$os_dir" apk add fail2ban || return 0
+    elif is_have_cmd_on_disk "$os_dir" apt-get; then
+        chroot_apt_install "$os_dir" fail2ban || return 0
+    elif is_have_cmd_on_disk "$os_dir" pacman; then
+        chroot "$os_dir" pacman -S --noconfirm fail2ban || return 0
+    elif is_have_cmd_on_disk "$os_dir" dnf; then
+        chroot "$os_dir" dnf install -y fail2ban || return 0
+    elif is_have_cmd_on_disk "$os_dir" yum; then
+        chroot "$os_dir" yum install -y fail2ban || return 0
+    elif is_have_cmd_on_disk "$os_dir" zypper; then
+        chroot "$os_dir" zypper --non-interactive install fail2ban || return 0
+    else
+        return 0
+    fi
+    if [ -f "$os_dir/etc/fail2ban/fail2ban.conf" ]; then
+        grep -qs '^allowipv6' "$os_dir/etc/fail2ban/fail2ban.conf" ||
+            sed -i '/^\[Definition\]/a allowipv6 = auto' "$os_dir/etc/fail2ban/fail2ban.conf"
+    fi
+    mkdir -p "$os_dir/etc/fail2ban/jail.d"
+    if [ -f "$os_dir/etc/alpine-release" ]; then
+        printf '%s\n' '[sshd]' 'enabled = true' "port = $port" \
+            >"$os_dir/etc/fail2ban/jail.d/reinstall-sshd.conf"
+        chroot "$os_dir" rc-update add fail2ban default || true
+    else
+        printf '%s\n' '[sshd]' 'enabled = true' 'backend = systemd' "port = $port" \
+            >"$os_dir/etc/fail2ban/jail.d/reinstall-sshd.conf"
+        chroot "$os_dir" systemctl enable fail2ban || true
+    fi
+}
+
+apply_user_cmd() {
+    local os_dir=$1
+    [ -s /configs/user_cmd.sh ] || return 0
+    mkdir -p "$os_dir/usr/local/sbin"
+    cp /configs/user_cmd.sh "$os_dir/usr/local/sbin/reinstall-user-cmd.sh"
+    chmod 700 "$os_dir/usr/local/sbin/reinstall-user-cmd.sh"
+    if [ -f "$os_dir/etc/alpine-release" ]; then
+        mkdir -p "$os_dir/etc/local.d"
+        cat >"$os_dir/etc/local.d/reinstall-user-cmd.start" <<'EOF'
+#!/bin/sh
+/bin/sh /usr/local/sbin/reinstall-user-cmd.sh
+rc=$?
+rm -f /etc/local.d/reinstall-user-cmd.start /usr/local/sbin/reinstall-user-cmd.sh
+exit $rc
+EOF
+        chmod +x "$os_dir/etc/local.d/reinstall-user-cmd.start"
+        chroot "$os_dir" rc-update add local default || true
+    else
+        mkdir -p "$os_dir/etc/systemd/system"
+        cat >"$os_dir/etc/systemd/system/reinstall-user-cmd.service" <<'EOF'
+[Unit]
+Description=Run reinstall.sh user command once
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c "/bin/sh /usr/local/sbin/reinstall-user-cmd.sh; rc=$?; systemctl disable reinstall-user-cmd.service >/dev/null 2>&1 || true; rm -f /etc/systemd/system/reinstall-user-cmd.service /usr/local/sbin/reinstall-user-cmd.sh; exit $rc"
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        chroot "$os_dir" systemctl enable reinstall-user-cmd.service || true
+    fi
+}
+
 basic_init() {
     local os_dir=$1
 
     apply_user_hostname "$os_dir"
-
-    # 此时不能用
-    # chroot $os_dir timedatectl set-timezone Etc/UTC
-    # Failed to create bus connection: No such file or directory
-
-    # debian 11 没有 systemd-firstboot
-    if is_have_cmd_on_disk $os_dir systemd-firstboot; then
-        if chroot $os_dir systemd-firstboot --help | grep -wq '\--force'; then
-            chroot $os_dir systemd-firstboot --timezone=Etc/UTC --force
-        else
-            chroot $os_dir systemd-firstboot --timezone=Etc/UTC
-        fi
-    fi
+    apply_timezone "$os_dir"
 
     # gentoo 不会自动创建 machine-id
     clear_machine_id $os_dir
@@ -2490,6 +2730,11 @@ basic_init() {
 
     # frpc
     add_frpc_systemd_service_if_need $os_dir
+
+    # bbr / fail2ban / user cmd
+    apply_bbr "$os_dir"
+    apply_fail2ban "$os_dir"
+    apply_user_cmd "$os_dir"
 }
 
 download_and_extract_pacman_pkg() {
@@ -2621,6 +2866,12 @@ EOF
         ext4) pkgs="$pkgs e2fsprogs" ;;
         btrfs) pkgs="$pkgs btrfs-progs" ;;
         esac
+        if [ -n "$dev_boot" ] && ! echo "$pkgs" | grep -qw e2fsprogs; then
+            pkgs="$pkgs e2fsprogs"
+        fi
+        if is_use_raid; then
+            pkgs="$pkgs mdadm"
+        fi
 
         if [ "$(uname -m)" = aarch64 ]; then
             pkgs="$pkgs archlinuxarm-keyring"
@@ -2660,6 +2911,15 @@ EOF
 
         # arm 的内核有多种选择，默认是 linux-aarch64，所以要添加 --noconfirm
         chroot $os_dir pacman -Syu --noconfirm linux
+
+        if is_use_raid; then
+            mdadm --detail --scan >$os_dir/etc/mdadm.conf
+            if [ -f $os_dir/etc/mkinitcpio.conf ] &&
+                ! grep -q 'mdadm_udev' $os_dir/etc/mkinitcpio.conf; then
+                sed -i -E 's/^(HOOKS=\(.*)\bfilesystems\b/\1mdadm_udev filesystems/' $os_dir/etc/mkinitcpio.conf
+            fi
+            chroot $os_dir mkinitcpio -P
+        fi
     }
 
     # shellcheck disable=SC2317
@@ -2917,6 +3177,13 @@ EOF
         # arch gentoo 推荐 efi 挂载在 /efi
         chroot $os_dir grub-install --efi-directory=/efi
         chroot $os_dir grub-install --efi-directory=/efi --removable
+        if is_use_raid; then
+            sync_raid_efi_trans "$os_dir" efi "$distro"
+        fi
+    elif is_use_raid; then
+        for d in $(get_raid_disks); do
+            chroot $os_dir grub-install "/dev/$d"
+        done
     else
         chroot $os_dir grub-install /dev/$xda
     fi
@@ -2948,6 +3215,7 @@ EOF
     # 删除 swap
     swapoff -a
     rm -rf $os_dir/swapfile
+    apply_persistent_swap "$os_dir"
 }
 
 get_http_file_size() {
@@ -3165,6 +3433,233 @@ fill_zero() {
     head -c "$bytes" /dev/zero >"$dev"
 }
 
+is_use_raid() {
+    [ -n "$raid" ]
+}
+
+part_dev() {
+    local disk=${1##*/}
+    local num=$2
+    case "$disk" in
+    *[0-9]) echo "/dev/${disk}p${num}" ;;
+    *) echo "/dev/${disk}${num}" ;;
+    esac
+}
+
+get_raid_disks() {
+    local min_disks=2 d name list="" count=0
+    case "$raid" in
+    0 | 1) min_disks=2 ;;
+    5) min_disks=3 ;;
+    6 | 10) min_disks=4 ;;
+    *) error_and_exit "Invalid raid level: $raid" ;;
+    esac
+
+    if [ -n "$raid_disks" ]; then
+        for d in $(printf '%s' "$raid_disks" | tr ',' ' '); do
+            d=${d##*/}
+            [ -e "/sys/block/$d" ] || error_and_exit "RAID disk not found: /dev/$d"
+            list="$list $d"
+            count=$((count + 1))
+        done
+    else
+        [ -n "$xda" ] && { list=" $xda"; count=1; }
+        for d in $(get_all_disks); do
+            name=${d##*/}
+            [ "$name" = "$xda" ] && continue
+            case "$name" in
+            loop* | sr* | nbd* | md* | dm-* | ram* | zram*) continue ;;
+            esac
+            [ "$(cat "/sys/block/$name/ro" 2>/dev/null || echo 1)" = 0 ] || continue
+            [ "$(cat "/sys/block/$name/size" 2>/dev/null || echo 0)" -gt 0 ] || continue
+            list="$list $name"
+            count=$((count + 1))
+        done
+    fi
+
+    if [ "$count" -lt "$min_disks" ]; then
+        error_and_exit "RAID $raid requires at least $min_disks disks, found $count."
+    fi
+    echo "$list" | sed 's/^ //'
+}
+
+wipe_raid_disks() {
+    local disks="$1" d p md
+    if command -v mdadm >/dev/null 2>&1; then
+        mdadm --stop --scan 2>/dev/null || true
+        for md in /dev/md[0-9]* /dev/md/*; do
+            [ -e "$md" ] || continue
+            mdadm --stop "$md" 2>/dev/null || true
+        done
+    fi
+    for d in $disks; do
+        for p in /sys/block/"$d"/"$d"*; do
+            [ -d "$p" ] || continue
+            mdadm --zero-superblock --force "/dev/${p##*/}" 2>/dev/null || true
+            command -v wipefs >/dev/null 2>&1 && wipefs -af "/dev/${p##*/}" 2>/dev/null || true
+        done
+        mdadm --zero-superblock --force "/dev/$d" 2>/dev/null || true
+        command -v wipefs >/dev/null 2>&1 && wipefs -af "/dev/$d" 2>/dev/null || true
+        dd if=/dev/zero of="/dev/$d" bs=1M count=2 conv=fsync 2>/dev/null || true
+        local bytes total_mb
+        bytes=$(blockdev --getsize64 "/dev/$d" 2>/dev/null || echo 0)
+        total_mb=$((bytes / 1048576))
+        if [ "$total_mb" -gt 4 ]; then
+            dd if=/dev/zero of="/dev/$d" bs=1M seek=$((total_mb - 2)) count=2 conv=fsync 2>/dev/null || true
+        fi
+    done
+    update_part
+}
+
+format_fs() {
+    local fstype=$1
+    local dev=$2
+    local ext4_opts=$3
+
+    case "$fstype" in
+    ext4)
+        mkfs.ext4 -F $ext4_opts "$dev"
+        ;;
+    xfs)
+        apk add xfsprogs
+        mkfs.xfs -f "$dev"
+        ;;
+    btrfs)
+        apk add btrfs-progs
+        mkfs.btrfs -f "$dev"
+        ;;
+    *)
+        error_and_exit "Unsupported filesystem: $fstype"
+        ;;
+    esac
+}
+
+setup_md_raid() {
+    local mode=$1
+    local ext4_opts=$2
+    local disks primary d count=0 boot_parts="" root_parts=""
+    disks=$(get_raid_disks)
+    primary=${disks%% *}
+    info "Setup RAID $raid ($root_fs) on: $disks"
+
+    apk add mdadm parted dosfstools
+    wipe_raid_disks "$disks"
+
+    for d in $disks; do
+        count=$((count + 1))
+        if is_efi; then
+            parted "/dev/$d" -s -- \
+                mklabel gpt \
+                mkpart '" "' fat32 1MiB 513MiB \
+                mkpart '" "' ext4 513MiB 1537MiB \
+                mkpart '" "' ext4 1537MiB 100% \
+                set 1 esp on \
+                set 2 raid on \
+                set 3 raid on
+        else
+            parted "/dev/$d" -s -- \
+                mklabel gpt \
+                mkpart '" "' ext4 1MiB 2MiB \
+                mkpart '" "' ext4 2MiB 1026MiB \
+                mkpart '" "' ext4 1026MiB 100% \
+                set 1 bios_grub on \
+                set 2 raid on \
+                set 3 raid on
+        fi
+        boot_parts="$boot_parts $(part_dev "$d" 2)"
+        root_parts="$root_parts $(part_dev "$d" 3)"
+    done
+    update_part
+
+    if is_efi; then
+        dev_efi=$(part_dev "$primary" 1)
+        mkfs.fat -F 32 "$dev_efi"
+    else
+        fill_zero "$(part_dev "$primary" 1)"
+    fi
+
+    mdadm --create /dev/md0 --run --force --level=1 --metadata=1.2 --raid-devices="$count" $boot_parts
+    mdadm --create /dev/md1 --run --force --level="$raid" --metadata=1.2 --raid-devices="$count" $root_parts
+    mkfs.ext4 -F $ext4_opts /dev/md0
+    format_fs "$root_fs" /dev/md1 "$ext4_opts"
+
+    dev_boot=/dev/md0
+    dev_os=/dev/md1
+    raid_disk_list=$disks
+    export RAID_MODE="$mode"
+}
+
+sync_raid_efi_trans() {
+    local os_dir=$1
+    local efi_rel=$2
+    local label_prefix=$3
+    is_efi && is_use_raid || return 0
+
+    local disks primary sec esp_dev part_num loader="" primary_bootnum="" cur_order rest new_order old_num
+    local efi_src="${os_dir%/}/${efi_rel#/}" mnt_tmp=/tmp/raid-efi-sync-mnt
+    disks=$(get_raid_disks)
+    primary=${disks%% *}
+    [ -d "$efi_src" ] || return 0
+
+    apk add lsblk dosfstools efibootmgr
+    for rel in \
+        "EFI/$label_prefix/shimx64.efi" \
+        "EFI/$label_prefix/grubx64.efi" \
+        "EFI/$label_prefix/grubaa64.efi" \
+        "EFI/BOOT/BOOTX64.EFI" \
+        "EFI/boot/bootx64.efi" \
+        "EFI/BOOT/BOOTAA64.EFI" \
+        "EFI/boot/bootaa64.efi"; do
+        if [ -f "$efi_src/$rel" ]; then
+            loader=$(printf '\\%s' "$(echo "$rel" | tr '/' '\\')")
+            break
+        fi
+    done
+
+    primary_bootnum=$(efibootmgr 2>/dev/null | awk -v lbl="$label_prefix" '
+        /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
+            name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+            if (tolower(name) == tolower(lbl)) { print substr($1, 5, 4); exit }
+        }')
+
+    mkdir -p "$mnt_tmp"
+    for sec in $disks; do
+        [ "$sec" = "$primary" ] && continue
+        esp_dev=$(lsblk -rno NAME,PARTTYPE "/dev/$sec" 2>/dev/null |
+            awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print "/dev/"$1; exit}')
+        [ -n "$esp_dev" ] || esp_dev=$(part_dev "$sec" 1)
+        [ -b "$esp_dev" ] || continue
+        umount "$esp_dev" 2>/dev/null || true
+        mkfs.fat -F 32 "$esp_dev" >/dev/null 2>&1 || continue
+        if mount "$esp_dev" "$mnt_tmp" 2>/dev/null; then
+            cp -a "$efi_src/." "$mnt_tmp/"
+            sync
+            umount "$mnt_tmp" 2>/dev/null || true
+        fi
+        if [ -n "$loader" ]; then
+            part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
+            for old_num in $(efibootmgr 2>/dev/null | awk -v lbl="${label_prefix}-${sec}" '
+                /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
+                    name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+                    if (tolower(name) == tolower(lbl)) print substr($1, 5, 4)
+                }'); do
+                efibootmgr -b "$old_num" -B >/dev/null 2>&1 || true
+            done
+            efibootmgr -c -d "/dev/$sec" -p "$part_num" -L "${label_prefix}-${sec}" -l "$loader" >/dev/null 2>&1 || true
+        fi
+    done
+    rmdir "$mnt_tmp" 2>/dev/null || true
+
+    if [ -n "$primary_bootnum" ]; then
+        cur_order=$(efibootmgr 2>/dev/null | awk -F': ' '/^BootOrder:/{print $2; exit}' | tr -d ' \r')
+        if [ -n "$cur_order" ]; then
+            rest=$(echo "$cur_order" | tr ',' '\n' | grep -vi "^${primary_bootnum}$" | awk 'NF{s=(s?s","$1:$1)}END{print s}')
+            [ -n "$rest" ] && new_order="${primary_bootnum},${rest}" || new_order="$primary_bootnum"
+            efibootmgr -o "$new_order" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 create_part() {
     # 除了 dd 都会用到
     info "Create Part"
@@ -3342,38 +3837,73 @@ create_part() {
             [ "$distro" = oracle ] || [ "$distro" = redhat ] ||
             [ "$distro" = anolis ] || [ "$distro" = opencloudos ] || [ "$distro" = openeuler ] ||
             [ "$distro" = ubuntu ]; then
-            # 这里的 fs 没有用，最终使用目标系统的格式化工具
-            fs=ext4
-            if is_efi; then
-                parted /dev/$xda -s -- \
-                    mklabel gpt \
-                    mkpart '" "' fat32 1MiB 101MiB \
-                    mkpart '" "' $fs 101MiB -$installer_part_size \
-                    mkpart '" "' ext4 -$installer_part_size 100% \
-                    set 1 esp on
-
-                dev_efi="/dev/$(xda 1)"       #1 efi
-                dev_os="/dev/$(xda 2)"        #2 os 用目标系统的格式化工具
-                dev_installer="/dev/$(xda 3)" #3 installer
-
+            if [ "$distro" = ubuntu ] && is_use_raid; then
+                setup_md_raid ubuntu ""
+            elif [ "$distro" = ubuntu ] && [ "$root_fs" != ext4 ]; then
+                if is_efi; then
+                    parted /dev/$xda -s -- \
+                        mklabel gpt \
+                        mkpart '" "' fat32 1MiB 101MiB \
+                        mkpart '" "' ext4 101MiB 613MiB \
+                        mkpart '" "' $root_fs 613MiB -$installer_part_size \
+                        mkpart '" "' ext4 -$installer_part_size 100% \
+                        set 1 esp on
+                    dev_efi="/dev/$(xda 1)"
+                    dev_boot="/dev/$(xda 2)"
+                    dev_os="/dev/$(xda 3)"
+                    dev_installer="/dev/$(xda 4)"
+                else
+                    parted /dev/$xda -s -- \
+                        mklabel gpt \
+                        mkpart '" "' ext4 1MiB 2MiB \
+                        mkpart '" "' ext4 2MiB 514MiB \
+                        mkpart '" "' $root_fs 514MiB -$installer_part_size \
+                        mkpart '" "' ext4 -$installer_part_size 100% \
+                        set 1 bios_grub on
+                    dev_grub="/dev/$(xda 1)"
+                    dev_boot="/dev/$(xda 2)"
+                    dev_os="/dev/$(xda 3)"
+                    dev_installer="/dev/$(xda 4)"
+                fi
+                update_part
+                [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"
+                [ -n "$dev_grub" ] && fill_zero "$dev_grub"
+                mkfs.ext4 -F "$dev_boot"
+                mkfs.ext4 -F "$dev_installer"
             else
-                parted /dev/$xda -s -- \
-                    mklabel gpt \
-                    mkpart '" "' ext4 1MiB 2MiB \
-                    mkpart '" "' $fs 2MiB -$installer_part_size \
-                    mkpart '" "' ext4 -$installer_part_size 100% \
-                    set 1 bios_grub on
+                # 这里的 fs 没有用，最终使用目标系统的格式化工具
+                part_fs=ext4
+                if is_efi; then
+                    parted /dev/$xda -s -- \
+                        mklabel gpt \
+                        mkpart '" "' fat32 1MiB 101MiB \
+                        mkpart '" "' $part_fs 101MiB -$installer_part_size \
+                        mkpart '" "' ext4 -$installer_part_size 100% \
+                        set 1 esp on
 
-                dev_grub="/dev/$(xda 1)"      #1 bios_grub
-                dev_os="/dev/$(xda 2)"        #2 os 用目标系统的格式化工具
-                dev_installer="/dev/$(xda 3)" #3 installer
+                    dev_efi="/dev/$(xda 1)"       #1 efi
+                    dev_os="/dev/$(xda 2)"        #2 os 用目标系统的格式化工具
+                    dev_installer="/dev/$(xda 3)" #3 installer
+
+                else
+                    parted /dev/$xda -s -- \
+                        mklabel gpt \
+                        mkpart '" "' ext4 1MiB 2MiB \
+                        mkpart '" "' $part_fs 2MiB -$installer_part_size \
+                        mkpart '" "' ext4 -$installer_part_size 100% \
+                        set 1 bios_grub on
+
+                    dev_grub="/dev/$(xda 1)"      #1 bios_grub
+                    dev_os="/dev/$(xda 2)"        #2 os 用目标系统的格式化工具
+                    dev_installer="/dev/$(xda 3)" #3 installer
+                fi
+
+                update_part
+                [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"    # efi
+                [ -n "$dev_grub" ] && fill_zero "$dev_grub" # bios_grub
+                :                                           # os 用目标系统的格式化工具
+                mkfs.ext4 -F "$dev_installer"               # installer
             fi
-
-            update_part
-            [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"    # efi
-            [ -n "$dev_grub" ] && fill_zero "$dev_grub" # bios_grub
-            :                                           # os 用目标系统的格式化工具
-            mkfs.ext4 -F "$dev_installer"               # installer
         else
             # 以下都用 dd qcow2
             # 1. 云镜像安装 fedora debian opensuse arch gentoo
@@ -3396,42 +3926,81 @@ create_part() {
         # https://gitlab.alpinelinux.org/alpine/alpine-conf/-/blob/3.18.1/setup-disk.in?ref_type=tags#L908
         # 而且 alpine 的 extlinux 不兼容 64bit ext4
         [ "$distro" = alpine ] && ext4_opts="-O ^64bit" || ext4_opts=
-        if is_efi; then
-            # efi
-            parted /dev/$xda -s -- \
-                mklabel gpt \
-                mkpart '" "' fat32 1MiB 101MiB \
-                mkpart '" "' ext4 101MiB 100% \
-                set 1 boot on
-
-            dev_efi="/dev/$(xda 1)" #1 efi
-            dev_os="/dev/$(xda 2)"  #2 os
-
-        elif is_xda_gt_2t; then
-            # bios > 2t
-            parted /dev/$xda -s -- \
-                mklabel gpt \
-                mkpart '" "' ext4 1MiB 2MiB \
-                mkpart '" "' ext4 2MiB 100% \
-                set 1 bios_grub on
-
-            dev_grub="/dev/$(xda 1)" #1 bios_grub
-            dev_os="/dev/$(xda 2)"   #2 os
-
+        if is_use_raid; then
+            setup_md_raid basic "$ext4_opts"
+        elif [ "$root_fs" != ext4 ]; then
+            if is_efi; then
+                parted /dev/$xda -s -- \
+                    mklabel gpt \
+                    mkpart '" "' fat32 1MiB 101MiB \
+                    mkpart '" "' ext4 101MiB 613MiB \
+                    mkpart '" "' $root_fs 613MiB 100% \
+                    set 1 boot on
+                dev_efi="/dev/$(xda 1)"
+                dev_boot="/dev/$(xda 2)"
+                dev_os="/dev/$(xda 3)"
+            elif is_xda_gt_2t; then
+                parted /dev/$xda -s -- \
+                    mklabel gpt \
+                    mkpart '" "' ext4 1MiB 2MiB \
+                    mkpart '" "' ext4 2MiB 514MiB \
+                    mkpart '" "' $root_fs 514MiB 100% \
+                    set 1 bios_grub on
+                dev_grub="/dev/$(xda 1)"
+                dev_boot="/dev/$(xda 2)"
+                dev_os="/dev/$(xda 3)"
+            else
+                parted /dev/$xda -s -- \
+                    mklabel msdos \
+                    mkpart primary ext4 1MiB 513MiB \
+                    mkpart primary $root_fs 513MiB 100% \
+                    set 1 boot on
+                dev_boot="/dev/$(xda 1)"
+                dev_os="/dev/$(xda 2)"
+            fi
+            update_part
+            [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"
+            [ -n "$dev_grub" ] && fill_zero "$dev_grub"
+            mkfs.ext4 -F $ext4_opts "$dev_boot"
+            format_fs "$root_fs" "$dev_os" "$ext4_opts"
         else
-            # bios
-            parted /dev/$xda -s -- \
-                mklabel msdos \
-                mkpart primary ext4 1MiB 100% \
-                set 1 boot on
+            if is_efi; then
+                # efi
+                parted /dev/$xda -s -- \
+                    mklabel gpt \
+                    mkpart '" "' fat32 1MiB 101MiB \
+                    mkpart '" "' ext4 101MiB 100% \
+                    set 1 boot on
 
-            dev_os="/dev/$(xda 1)" #1 os
+                dev_efi="/dev/$(xda 1)" #1 efi
+                dev_os="/dev/$(xda 2)"  #2 os
+
+            elif is_xda_gt_2t; then
+                # bios > 2t
+                parted /dev/$xda -s -- \
+                    mklabel gpt \
+                    mkpart '" "' ext4 1MiB 2MiB \
+                    mkpart '" "' ext4 2MiB 100% \
+                    set 1 bios_grub on
+
+                dev_grub="/dev/$(xda 1)" #1 bios_grub
+                dev_os="/dev/$(xda 2)"   #2 os
+
+            else
+                # bios
+                parted /dev/$xda -s -- \
+                    mklabel msdos \
+                    mkpart primary ext4 1MiB 100% \
+                    set 1 boot on
+
+                dev_os="/dev/$(xda 1)" #1 os
+            fi
+
+            update_part
+            [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"    # efi
+            [ -n "$dev_grub" ] && fill_zero "$dev_grub" # bios_grub
+            mkfs.ext4 -F $ext4_opts "$dev_os"           # os
         fi
-
-        update_part
-        [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"    # efi
-        [ -n "$dev_grub" ] && fill_zero "$dev_grub" # bios_grub
-        mkfs.ext4 -F $ext4_opts "$dev_os"           # os
     else
         # iso 安装红帽系或ubuntu
         # 对于红帽系是临时分区表，安装时除了 installer 分区，其他分区会重建为默认的大小
@@ -4557,6 +5126,7 @@ EOF
     # 删除 swap
     swapoff -a
     rm -f $os_dir/swapfile
+    apply_persistent_swap "$os_dir"
 }
 
 setup_nocloud() {
@@ -4684,14 +5254,28 @@ create_swap() {
     swapfile=$2
 
     if ! grep $swapfile /proc/swaps; then
+        local target_dir target_fs
+        target_dir=$(dirname "$swapfile")
+        target_fs=$(df -T "$target_dir" 2>/dev/null | awk 'NR==2{print $2}')
+        [ -n "$target_fs" ] || target_fs=$root_fs
+        if [ "$target_fs" = btrfs ] && command -v btrfs >/dev/null 2>&1 &&
+            btrfs filesystem mkswapfile --size "${swapsize}m" "$swapfile" 2>/dev/null; then
+            chmod 0600 "$swapfile"
+            swapon "$swapfile"
+            return
+        fi
         # 用兼容 btrfs 的方式创建 swapfile
-        truncate -s 0 $swapfile
+        truncate -s 0 "$swapfile"
         # 如果分区不支持 chattr +C 会显示错误但返回值是 0
-        chattr +C $swapfile 2>/dev/null
-        fallocate -l ${swapsize}M $swapfile
-        chmod 0600 $swapfile
-        mkswap $swapfile
-        swapon $swapfile
+        chattr +C "$swapfile" 2>/dev/null || true
+        if [ "$target_fs" = btrfs ]; then
+            dd if=/dev/zero of="$swapfile" bs=1M count="$swapsize" conv=fsync 2>/dev/null
+        else
+            fallocate -l "${swapsize}M" "$swapfile"
+        fi
+        chmod 0600 "$swapfile"
+        mkswap "$swapfile"
+        swapon "$swapfile"
     fi
 }
 
@@ -5155,7 +5739,14 @@ download_qcow() {
     info "Download qcow2 image"
 
     mkdir -p /installer
-    mount "/dev/$(xda installer)" /installer
+    if [ "$distro" = ubuntu ] && is_use_raid; then
+        mkdir -p /os
+        mount -o noatime "$dev_os" /os
+        mkdir -p /os/.reinstall-tmp
+        mount --bind /os/.reinstall-tmp /installer
+    else
+        mount "/dev/$(xda installer)" /installer
+    fi
 
     qcow_file=/installer/cloud_image.qcow2
     if [ -n "$img_type_warp" ]; then
@@ -5575,6 +6166,11 @@ install_fnos() {
 
     # frpc
     add_frpc_systemd_service_if_need $os_dir
+
+    # bbr / fail2ban / user cmd
+    apply_bbr "$os_dir"
+    apply_fail2ban "$os_dir"
+    apply_user_cmd "$os_dir"
 }
 
 install_qcow_by_copy() {
@@ -5917,7 +6513,11 @@ EOF
 
         # 安装 mbr
         if ! is_efi; then
-            if false; then
+            if is_use_raid; then
+                for d in $(get_raid_disks); do
+                    chroot $os_dir grub-install "/dev/$d"
+                done
+            elif false; then
                 # debconf-show grub-pc
                 # 每次开机硬盘名字可能不一样，但是 debian netboot 安装后也是设置了 grub-pc/install_devices
                 echo grub-pc grub-pc/install_devices multiselect /dev/$xda | chroot $os_dir debconf-set-selections # 22.04
@@ -6052,23 +6652,32 @@ EOF
 
         # 更改 efi 目录的 grub.cfg 写死的 fsuuid
         # 因为 24.04 fsuuid 对应 boot 分区
+        local os_dev=${target_os_dev:-/dev/$(xda os)}
+        local boot_dev=${target_boot_dev:-}
         efi_grub_cfg=$os_dir/boot/efi/EFI/ubuntu/grub.cfg
-        if is_efi; then
-            os_uuid=$(lsblk -rno UUID "/dev/$(xda os)")
-            sed -Ei "s|[0-9a-f-]{36}|$os_uuid|i" $efi_grub_cfg
-
-            # 24.04 移除 boot 分区后，需要添加 /boot 路径
-            if grep "'/grub'" $efi_grub_cfg; then
-                sed -i "s|'/grub'|'/boot/grub'|" $efi_grub_cfg
+        if is_efi && [ -f "$efi_grub_cfg" ]; then
+            if [ -n "$boot_dev" ]; then
+                boot_uuid=$(lsblk -rno UUID "$boot_dev")
+                sed -Ei "s|[0-9a-f-]{36}|$boot_uuid|i" $efi_grub_cfg
+                sed -i "s|'/boot/grub'|'/grub'|" $efi_grub_cfg
+            else
+                os_uuid=$(lsblk -rno UUID "$os_dev")
+                sed -Ei "s|[0-9a-f-]{36}|$os_uuid|i" $efi_grub_cfg
+                # 24.04 移除 boot 分区后，需要添加 /boot 路径
+                if grep "'/grub'" $efi_grub_cfg; then
+                    sed -i "s|'/grub'|'/boot/grub'|" $efi_grub_cfg
+                fi
             fi
         fi
 
         # 处理 40-force-partuuid.cfg
         force_partuuid_cfg=$os_dir/etc/default/grub.d/40-force-partuuid.cfg
         if [ -e $force_partuuid_cfg ]; then
-            if is_virt; then
+            if is_use_raid || [ "$root_fs" != ext4 ]; then
+                sed -i "/^GRUB_FORCE_PARTUUID=/d" $force_partuuid_cfg
+            elif is_virt; then
                 # 更改写死的 partuuid
-                os_part_uuid=$(lsblk -rno PARTUUID "/dev/$(xda os)")
+                os_part_uuid=$(lsblk -rno PARTUUID "$os_dev")
                 sed -i "s/^GRUB_FORCE_PARTUUID=.*/GRUB_FORCE_PARTUUID=$os_part_uuid/" $force_partuuid_cfg
             else
                 # 独服不应该使用 initrdless boot
@@ -6076,20 +6685,58 @@ EOF
             fi
         fi
 
+        # 安装自定义文件系统 / RAID 工具并更新 initramfs
+        local extra_pkgs=""
+        [ "$root_fs" = xfs ] && extra_pkgs="$extra_pkgs xfsprogs"
+        [ "$root_fs" = btrfs ] && extra_pkgs="$extra_pkgs btrfs-progs"
+        if is_use_raid; then
+            extra_pkgs="$extra_pkgs mdadm"
+            is_efi && extra_pkgs="$extra_pkgs dosfstools efibootmgr"
+        fi
+        [ -n "$extra_pkgs" ] && chroot_apt_install $os_dir $extra_pkgs
+        if is_use_raid; then
+            mkdir -p $os_dir/etc/mdadm
+            mdadm --detail --scan >$os_dir/etc/mdadm/mdadm.conf
+        fi
+
         # 要重新生成 grub.cfg，因为
         # 1 我们删除了 boot 分区
         # 2 改动了 /etc/default/grub.d/40-force-partuuid.cfg
+        if is_use_raid || [ "$root_fs" != ext4 ]; then
+            chroot $os_dir update-initramfs -u -k all
+        fi
         chroot $os_dir update-grub
 
         # 还原 grub 配置（os prober）
         mv $os_dir/etc/default/grub.orig $os_dir/etc/default/grub
 
         # fstab
-        # 24.04 镜像有boot分区，但我们不需要
-        sed -i '/[[:space:]]\/boot[[:space:]]/d' $os_dir/etc/fstab
+        if is_use_raid || [ "$root_fs" != ext4 ]; then
+            os_uuid=$(lsblk -rno UUID "$os_dev")
+            local passno=0
+            [ "$root_fs" = ext4 ] && passno=1
+            sed -i '/[[:space:]]\/[[:space:]]/d' $os_dir/etc/fstab
+            sed -i '/[[:space:]]\/boot[[:space:]]/d' $os_dir/etc/fstab
+            echo "UUID=$os_uuid / $root_fs defaults 0 $passno" >>$os_dir/etc/fstab
+            if [ -n "$boot_dev" ]; then
+                boot_uuid=$(lsblk -rno UUID "$boot_dev")
+                echo "UUID=$boot_uuid /boot ext4 defaults 0 2" >>$os_dir/etc/fstab
+            fi
+        else
+            # 24.04 镜像有boot分区，但我们不需要
+            sed -i '/[[:space:]]\/boot[[:space:]]/d' $os_dir/etc/fstab
+        fi
         if ! is_efi; then
             # bios 删除 efi 条目
             sed -i '/[[:space:]]\/boot\/efi[[:space:]]/d' $os_dir/etc/fstab
+        elif is_use_raid; then
+            sed -i '/[[:space:]]\/boot\/efi[[:space:]]/d' $os_dir/etc/fstab
+            local efi_uuid
+            efi_uuid=$(lsblk -rno UUID "${target_efi_dev:-$dev_efi}")
+            echo "UUID=$efi_uuid /boot/efi vfat umask=0077 0 1" >>$os_dir/etc/fstab
+            chroot $os_dir grub-install --efi-directory=/boot/efi --bootloader-id=ubuntu --recheck
+            chroot $os_dir grub-install --efi-directory=/boot/efi --removable
+            sync_raid_efi_trans "$os_dir" boot/efi ubuntu
         fi
 
         restore_resolv_conf $os_dir
@@ -6217,19 +6864,37 @@ EOF
 
     # 使用目标系统的格式化程序
     # centos8 如果用alpine格式化xfs，grub2-mkconfig和grub2里面都无法识别xfs分区
-    mount_nouuid /dev/$os_part /nbd/
-    mount_pseudo_fs /nbd/
-    case "$os_part_fstype" in
-    ext4) chroot /nbd mkfs.ext4 -F -L "$os_part_label" -U "$os_part_uuid" "/dev/$(xda os)" ;;
-    xfs) chroot /nbd mkfs.xfs -f -L "$os_part_label" -m uuid=$os_part_uuid "/dev/$(xda os)" ;;
-    esac
-    umount -R /nbd/
+    local target_os_dev="/dev/$(xda os)"
+    local target_boot_dev=""
+    local target_efi_dev=""
+    is_efi && target_efi_dev="${dev_efi:-/dev/$(xda efi)}"
+    if [ "$distro" = ubuntu ] && is_use_raid; then
+        target_os_dev="$dev_os"
+        target_boot_dev="$dev_boot"
+    elif [ "$distro" = ubuntu ] && [ "$root_fs" != ext4 ]; then
+        target_boot_dev="$dev_boot"
+        format_fs "$root_fs" "$target_os_dev"
+    else
+        mount_nouuid /dev/$os_part /nbd/
+        mount_pseudo_fs /nbd/
+        case "$os_part_fstype" in
+        ext4) chroot /nbd mkfs.ext4 -F -L "$os_part_label" -U "$os_part_uuid" "$target_os_dev" ;;
+        xfs) chroot /nbd mkfs.xfs -f -L "$os_part_label" -m uuid=$os_part_uuid "$target_os_dev" ;;
+        esac
+        umount -R /nbd/
+    fi
 
     # TODO: ubuntu 镜像缺少 mkfs.fat/vfat/dosfstools? initrd 不需要检查fs完整性？
 
     # 创建并挂载 /os
     mkdir -p /os
-    mount -o noatime "/dev/$(xda os)" /os/
+    if ! { [ "$distro" = ubuntu ] && is_use_raid; }; then
+        mount -o noatime "$target_os_dev" /os/
+    fi
+    if [ -n "$target_boot_dev" ]; then
+        mkdir -p /os/boot
+        mount -t ext4 "$target_boot_dev" /os/boot/
+    fi
 
     # 如果是 efi 则创建 /os/boot/efi
     # 如果镜像有 efi 分区也创建 /os/boot/efi，用于复制 efi 分区的文件
@@ -6240,7 +6905,7 @@ EOF
         # 预先挂载 /os/boot/efi 因为可能 boot 和 efi 在同一个分区（openeuler 24.03 arm）
         # 复制 boot 时可以会复制 efi 的文件
         if is_efi; then
-            mount -o $efi_mount_opts "/dev/$(xda efi)" /os/boot/efi/
+            mount -o $efi_mount_opts "$target_efi_dev" /os/boot/efi/
         fi
     fi
 
@@ -6281,8 +6946,16 @@ EOF
     if is_efi; then
         umount /os/boot/efi/
     fi
-    umount /os/
-    umount /installer/
+    if [ -n "$target_boot_dev" ]; then
+        umount /os/boot/
+    fi
+    if [ "$distro" = ubuntu ] && is_use_raid; then
+        umount /installer/
+        rm -rf /os/.reinstall-tmp
+    else
+        umount /os/
+        umount /installer/
+    fi
 
     # 如果镜像有独立的efi分区（包括efi+boot在同一个分区），复制其uuid
     # 如果有相同uuid的fat分区，则无法挂载
@@ -6291,23 +6964,34 @@ EOF
     if is_efi && [ -n "$efi_part_uuid" ] && ! [ "$efi_part" = "$os_part" ]; then
         info "Copy efi partition uuid"
         apk add mtools
-        mlabel -N "$(echo $efi_part_uuid | sed 's/-//')" -i "/dev/$(xda efi)" ::$efi_part_label
+        mlabel -N "$(echo $efi_part_uuid | sed 's/-//')" -i "$target_efi_dev" ::$efi_part_label
         apk del mtools
         update_part
     fi
 
     # 删除 installer 分区并扩容
-    info "Delete installer partition"
-    apk add parted
-    parted /dev/$xda -s -- rm 3
-    update_part
-    resize_after_install_cloud_image
+    if ! { [ "$distro" = ubuntu ] && is_use_raid; }; then
+        info "Delete installer partition"
+        apk add parted
+        if [ "$distro" = ubuntu ] && [ "$root_fs" != ext4 ]; then
+            parted /dev/$xda -s -- rm 4
+        else
+            parted /dev/$xda -s -- rm 3
+        fi
+        update_part
+        resize_after_install_cloud_image
+    fi
 
-    # 重新挂载 /os /boot/efi
+    # 重新挂载 /os /boot /boot/efi
     info "Re-mount disk"
-    mount -o noatime "/dev/$(xda os)" /os/
+    if ! { [ "$distro" = ubuntu ] && is_use_raid; }; then
+        mount -o noatime "$target_os_dev" /os/
+    fi
+    if [ -n "$target_boot_dev" ]; then
+        mount -t ext4 "$target_boot_dev" /os/boot/
+    fi
     if is_efi; then
-        mount -o $efi_mount_opts "/dev/$(xda efi)" /os/boot/efi/
+        mount -o $efi_mount_opts "$target_efi_dev" /os/boot/efi/
     fi
 
     # 创建 swap
@@ -6331,6 +7015,7 @@ EOF
     # 删除 swapfile
     swapoff -a
     rm -f /os/swapfile
+    apply_persistent_swap /os
 }
 
 get_partition_table_format() {
@@ -6582,16 +7267,24 @@ mount_part_basic_layout() {
     # 挂载系统分区
     # 如果安装了 util-linux，可以自动识别文件系统类型
     local t_opts=
+    local target_os_dev=${dev_os:-/dev/$(xda os)}
+    local target_efi_dev=${dev_efi:-/dev/$(xda efi)}
     if [ -n "$os_fs" ]; then
         t_opts="-t $os_fs"
     fi
     mkdir -p "$os_dir"
-    mount $t_opts "/dev/$(xda os)" "$os_dir"
+    mount $t_opts "$target_os_dev" "$os_dir"
+
+    # 独立 /boot 分区 (RAID 或 xfs/btrfs)
+    if [ -n "$dev_boot" ]; then
+        mkdir -p "$os_dir/boot"
+        mount -t ext4 "$dev_boot" "$os_dir/boot"
+    fi
 
     # 挂载 efi 分区
     if is_efi; then
         mkdir -p "$efi_dir"
-        mount -t vfat -o umask=077 "/dev/$(xda efi)" "$efi_dir"
+        mount -t vfat -o umask=077 "$target_efi_dev" "$efi_dir"
     fi
 }
 
@@ -9050,6 +9743,7 @@ set_max_sectors_kb_for_tencent_cloud_persist() {
         # swap off
         swapoff -a
         rm -f $os_dir/swapfile
+        apply_persistent_swap "$os_dir"
     fi
 }
 
