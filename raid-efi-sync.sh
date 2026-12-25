@@ -17,7 +17,12 @@ efi_src="${target_root%/}/${efi_rel#/}"
 [ -d "$efi_src" ] || { echo "raid-efi-sync.sh: missing $efi_src" >&2; exit 0; }
 
 primary_disk=${1##*/}
-mounted_esp=$(mount | awk -v mp="$efi_src" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
+mounted_esp=$(awk -v mp="$efi_src" '$2==mp && $1 ~ /^\/dev\// {print $1; exit}' /proc/mounts 2>/dev/null || true)
+[ -n "$mounted_esp" ] || mounted_esp=$(mount | awk -v mp="$efi_src" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
+if [ -z "$mounted_esp" ]; then
+    echo "raid-efi-sync.sh: cannot determine primary ESP for $efi_src; skipping" >&2
+    exit 0
+fi
 if [ -n "$mounted_esp" ]; then
     if command -v lsblk >/dev/null 2>&1; then
         pk=$(lsblk -rno PKNAME "$mounted_esp" 2>/dev/null | head -n1 || true)
@@ -54,6 +59,8 @@ find_esp_part() {
 run_efibootmgr() {
     if command -v efibootmgr >/dev/null 2>&1; then
         efibootmgr "$@"
+    elif [ "$target_root" = "/target" ] && command -v in-target >/dev/null 2>&1; then
+        in-target efibootmgr "$@"
     elif [ "$target_root" != "/" ] && [ -d "$target_root/usr" ]; then
         chroot "$target_root" efibootmgr "$@"
     else
@@ -66,12 +73,22 @@ mkfs_vfat() {
         mkfs.vfat -F 32 "$1"
     elif command -v mkfs.fat >/dev/null 2>&1; then
         mkfs.fat -F 32 "$1"
+    elif command -v mkdosfs >/dev/null 2>&1; then
+        mkdosfs -F 32 "$1"
+    elif [ "$target_root" = "/target" ] && command -v in-target >/dev/null 2>&1; then
+        in-target mkfs.vfat -F 32 "$1"
     elif [ "$target_root" != "/" ]; then
         chroot "$target_root" mkfs.vfat -F 32 "$1"
     else
         return 1
     fi
 }
+
+if [ -f "$efi_src/EFI/$label_prefix/grubx64.efi" ] && [ ! -f "$efi_src/EFI/BOOT/BOOTX64.EFI" ]; then
+    mkdir -p "$efi_src/EFI/BOOT" && cp "$efi_src/EFI/$label_prefix/grubx64.efi" "$efi_src/EFI/BOOT/BOOTX64.EFI" || true
+elif [ -f "$efi_src/EFI/$label_prefix/grubaa64.efi" ] && [ ! -f "$efi_src/EFI/BOOT/BOOTAA64.EFI" ]; then
+    mkdir -p "$efi_src/EFI/BOOT" && cp "$efi_src/EFI/$label_prefix/grubaa64.efi" "$efi_src/EFI/BOOT/BOOTAA64.EFI" || true
+fi
 
 detect_efi_loader() {
     for rel in \
@@ -121,9 +138,19 @@ for sec in $all_disks; do
     [ "$sec_disk" = "$primary_disk" ] && continue
     esp_dev=$(find_esp_part "$sec_disk" || true)
     [ -n "$esp_dev" ] || { echo "raid-efi-sync.sh: no ESP on /dev/$sec_disk" >&2; continue; }
+    [ "$esp_dev" = "$mounted_esp" ] && continue
+    if grep -Fq "$esp_dev " /proc/mounts 2>/dev/null; then
+        echo "raid-efi-sync.sh: skipping mounted $esp_dev" >&2
+        continue
+    fi
+    esp_uuid=$(blkid -s UUID -o value "$esp_dev" 2>/dev/null || blkid "$esp_dev" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p' | head -n1 || true)
+    if [ -n "$esp_uuid" ] && [ -r "${target_root%/}/etc/fstab" ] && grep -Fq "$esp_uuid" "${target_root%/}/etc/fstab"; then
+        echo "raid-efi-sync.sh: skipping $esp_dev (UUID $esp_uuid in fstab)" >&2
+        continue
+    fi
     umount "$esp_dev" 2>/dev/null || true
     mkfs_vfat "$esp_dev" >/dev/null || { echo "raid-efi-sync.sh: mkfs.vfat failed on $esp_dev" >&2; continue; }
-    if mount "$esp_dev" "$mnt_tmp"; then
+    if mount -t vfat "$esp_dev" "$mnt_tmp" 2>/dev/null || mount "$esp_dev" "$mnt_tmp"; then
         cp -a "$efi_src/." "$mnt_tmp/"
         sync
         umount "$mnt_tmp" 2>/dev/null || true

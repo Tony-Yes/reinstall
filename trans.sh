@@ -3769,6 +3769,15 @@ sync_raid_efi_trans() {
     [ -d "$efi_src" ] || return 0
 
     apk add lsblk dosfstools efibootmgr
+    if [ -f "$efi_src/EFI/$label_prefix/grubx64.efi" ] && [ ! -f "$efi_src/EFI/BOOT/BOOTX64.EFI" ]; then
+        mkdir -p "$efi_src/EFI/BOOT" && cp "$efi_src/EFI/$label_prefix/grubx64.efi" "$efi_src/EFI/BOOT/BOOTX64.EFI" || true
+    elif [ -f "$efi_src/EFI/GRUB/grubx64.efi" ] && [ ! -f "$efi_src/EFI/BOOT/BOOTX64.EFI" ]; then
+        mkdir -p "$efi_src/EFI/BOOT" && cp "$efi_src/EFI/GRUB/grubx64.efi" "$efi_src/EFI/BOOT/BOOTX64.EFI" || true
+    elif [ -f "$efi_src/EFI/$label_prefix/grubaa64.efi" ] && [ ! -f "$efi_src/EFI/BOOT/BOOTAA64.EFI" ]; then
+        mkdir -p "$efi_src/EFI/BOOT" && cp "$efi_src/EFI/$label_prefix/grubaa64.efi" "$efi_src/EFI/BOOT/BOOTAA64.EFI" || true
+    elif [ -f "$efi_src/EFI/GRUB/grubaa64.efi" ] && [ ! -f "$efi_src/EFI/BOOT/BOOTAA64.EFI" ]; then
+        mkdir -p "$efi_src/EFI/BOOT" && cp "$efi_src/EFI/GRUB/grubaa64.efi" "$efi_src/EFI/BOOT/BOOTAA64.EFI" || true
+    fi
     for rel in \
         "EFI/$label_prefix/shimx64.efi" \
         "EFI/$label_prefix/shimaa64.efi" \
@@ -3812,6 +3821,16 @@ sync_raid_efi_trans() {
             awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print "/dev/"$1; exit}')
         [ -n "$esp_dev" ] || esp_dev=$(part_dev "$sec" 1)
         [ -b "$esp_dev" ] || continue
+        if grep -Fq "$esp_dev " /proc/mounts 2>/dev/null; then
+            echo "warn: skipping mounted $esp_dev"
+            continue
+        fi
+        local esp_uuid
+        esp_uuid=$(blkid -s UUID -o value "$esp_dev" 2>/dev/null || blkid "$esp_dev" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p' | head -n1 || true)
+        if [ -n "$esp_uuid" ] && [ -r "$os_dir/etc/fstab" ] && grep -Fq "$esp_uuid" "$os_dir/etc/fstab"; then
+            echo "warn: skipping $esp_dev (UUID $esp_uuid in fstab)"
+            continue
+        fi
         umount "$esp_dev" 2>/dev/null || true
         mkfs.fat -F 32 "$esp_dev" >/dev/null || { echo "warn: mkfs.fat failed on $esp_dev"; continue; }
         if mount "$esp_dev" "$mnt_tmp"; then
