@@ -11,11 +11,27 @@ target_root=$1
 efi_rel=$2
 label_prefix=$3
 shift 3
-primary_disk=${1##*/}
-shift
+all_disks="$*"
 
 efi_src="${target_root%/}/${efi_rel#/}"
 [ -d "$efi_src" ] || { echo "raid-efi-sync.sh: missing $efi_src" >&2; exit 0; }
+
+primary_disk=${1##*/}
+mounted_esp=$(mount | awk -v mp="$efi_src" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
+if [ -n "$mounted_esp" ]; then
+    if command -v lsblk >/dev/null 2>&1; then
+        pk=$(lsblk -rno PKNAME "$mounted_esp" 2>/dev/null | head -n1 || true)
+        [ -n "$pk" ] && primary_disk=${pk##*/}
+    fi
+    if [ "$primary_disk" = "${1##*/}" ]; then
+        base=${mounted_esp##*/}
+        case "$base" in
+            nvme*p[0-9]* | mmcblk*p[0-9]* | vd*p[0-9]* | loop*p[0-9]*) base=${base%p[0-9]*} ;;
+            *) base=$(echo "$base" | sed 's/[0-9]*$//') ;;
+        esac
+        [ -n "$base" ] && primary_disk=$base
+    fi
+fi
 
 find_esp_part() {
     d=$1
@@ -60,8 +76,15 @@ mkfs_vfat() {
 detect_efi_loader() {
     for rel in \
         "EFI/$label_prefix/shimx64.efi" \
+        "EFI/$label_prefix/shimaa64.efi" \
         "EFI/$label_prefix/grubx64.efi" \
         "EFI/$label_prefix/grubaa64.efi" \
+        "EFI/GRUB/grubx64.efi" \
+        "EFI/GRUB/grubaa64.efi" \
+        "EFI/grub/grubx64.efi" \
+        "EFI/grub/grubaa64.efi" \
+        "EFI/systemd/systemd-bootx64.efi" \
+        "EFI/systemd/systemd-bootaa64.efi" \
         "EFI/BOOT/BOOTX64.EFI" \
         "EFI/boot/bootx64.efi" \
         "EFI/BOOT/BOOTAA64.EFI" \
@@ -71,6 +94,11 @@ detect_efi_loader() {
             return 0
         fi
     done
+    found_efi=$(find "$efi_src" -maxdepth 3 -type f -iname '*.efi' 2>/dev/null | head -n1 || true)
+    if [ -n "$found_efi" ]; then
+        printf '\\%s' "$(echo "${found_efi#"${efi_src%/}/"}" | tr '/' '\\')"
+        return 0
+    fi
     return 1
 }
 
@@ -78,37 +106,41 @@ loader=$(detect_efi_loader || true)
 primary_bootnum=""
 if run_efibootmgr >/dev/null 2>&1; then
     primary_bootnum=$(run_efibootmgr | awk -v lbl="$label_prefix" '
-        /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
-            name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
-            if (tolower(name) == tolower(lbl)) { print substr($1, 5, 4); exit }
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]/ {
+            name=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+            l=tolower(lbl); n=tolower(name)
+            if (n == l || (l == "nixos" && n == "linux boot manager") || ((l == "arch" || l == "gentoo" || l == "aosc") && n == "grub")) { print substr($1, 5, 4); exit }
         }')
 fi
 
 mnt_tmp=/tmp/raid-efi-sync-mnt
 mkdir -p "$mnt_tmp"
 
-for sec in "$@"; do
+for sec in $all_disks; do
     sec_disk=${sec##*/}
+    [ "$sec_disk" = "$primary_disk" ] && continue
     esp_dev=$(find_esp_part "$sec_disk" || true)
     [ -n "$esp_dev" ] || { echo "raid-efi-sync.sh: no ESP on /dev/$sec_disk" >&2; continue; }
     umount "$esp_dev" 2>/dev/null || true
-    mkfs_vfat "$esp_dev" >/dev/null 2>&1 || continue
-    if mount "$esp_dev" "$mnt_tmp" 2>/dev/null; then
+    mkfs_vfat "$esp_dev" >/dev/null || { echo "raid-efi-sync.sh: mkfs.vfat failed on $esp_dev" >&2; continue; }
+    if mount "$esp_dev" "$mnt_tmp"; then
         cp -a "$efi_src/." "$mnt_tmp/"
         sync
         umount "$mnt_tmp" 2>/dev/null || true
+    else
+        echo "raid-efi-sync.sh: mount failed on $esp_dev" >&2
     fi
     if [ -n "$loader" ] && run_efibootmgr >/dev/null 2>&1; then
         sec_label="${label_prefix}-${sec_disk}"
         part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
         for old_num in $(run_efibootmgr | awk -v lbl="$sec_label" '
-            /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
-                name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+            /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]/ {
+                name=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
                 if (tolower(name) == tolower(lbl)) print substr($1, 5, 4)
             }'); do
             run_efibootmgr -b "$old_num" -B >/dev/null 2>&1 || true
         done
-        run_efibootmgr -c -d "/dev/$sec_disk" -p "$part_num" -L "$sec_label" -l "$loader" >/dev/null 2>&1 || true
+        run_efibootmgr -c -d "/dev/$sec_disk" -p "$part_num" -L "$sec_label" -l "$loader" || echo "raid-efi-sync.sh: efibootmgr -c failed on /dev/$sec_disk" >&2
     fi
 done
 

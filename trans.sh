@@ -419,7 +419,7 @@ update_part() {
     # partx
     # https://access.redhat.com/solutions/199573
     if is_have_cmd partx; then
-        partx -u /dev/$xda
+        partx -u /dev/$xda 2>/dev/null || true
         sleep 1
     fi
 
@@ -1755,7 +1755,11 @@ install_alpine() {
     KERNELOPTS="$(get_ttys console=)"
     export KERNELOPTS
     export BOOTLOADER="grub"
-    setup-disk -m sys -k $kernel_flavor /os
+    if is_use_raid; then
+        setup-disk -m sys -k $kernel_flavor -b "/dev/$(get_raid_disks | awk '{print $1}')" /os
+    else
+        setup-disk -m sys -k $kernel_flavor /os
+    fi
 
     # 删除 setup-disk 时自动安装的包
     apk del e2fsprogs dosfstools efibootmgr grub*
@@ -1881,7 +1885,11 @@ install_alpine() {
     if is_use_raid; then
         chroot /os apk add mdadm
         mdadm --detail --scan >/os/etc/mdadm.conf
-        chroot /os rc-update add mdraid boot
+        if [ -f /os/etc/init.d/mdadm-raid ]; then
+            chroot /os rc-update add mdadm-raid boot
+        elif [ -f /os/etc/init.d/mdraid ]; then
+            chroot /os rc-update add mdraid boot
+        fi
     fi
     if is_use_raid || [ "$root_fs" != ext4 ]; then
         if [ -f /os/etc/mkinitfs/mkinitfs.conf ]; then
@@ -1889,11 +1897,13 @@ install_alpine() {
             is_use_raid && mkfeats="raid"
             [ "$root_fs" != ext4 ] && mkfeats="$mkfeats $root_fs"
             for feat in $mkfeats; do
-                grep -Eq "features=\".*\b${feat}\b" /os/etc/mkinitfs/mkinitfs.conf ||
-                    sed -i "/features=\"/s/\"$/ ${feat}\"/" /os/etc/mkinitfs/mkinitfs.conf
+                grep -Eq "^features=\"([^\"]*[[:space:]])?${feat}([[:space:]]|\")" /os/etc/mkinitfs/mkinitfs.conf ||
+                    sed -i "/^features=\"/s/\"$/ ${feat}\"/" /os/etc/mkinitfs/mkinitfs.conf
             done
             for kdir in /os/lib/modules/*-*; do
-                [ -d "$kdir" ] && chroot /os mkinitfs -k "$(basename "$kdir")"
+                if [ -d "$kdir" ]; then
+                    chroot /os mkinitfs -k "$(basename "$kdir")"
+                fi
             done
         fi
     fi
@@ -2106,6 +2116,14 @@ install_nixos() {
 
     # 生成配置并显示
     nixos-generate-config --root /os
+    if is_use_raid; then
+        for md_dev in /dev/md0 /dev/md1; do
+            md_uuid=$(blkid -s UUID -o value "$md_dev" 2>/dev/null || true)
+            if [ -n "$md_uuid" ]; then
+                sed -i "s|device = \"$md_dev\";|device = \"/dev/disk/by-uuid/$md_uuid\";|g" /os/etc/nixos/hardware-configuration.nix
+            fi
+        done
+    fi
     echo "Original NixOS Configuration:"
     show_nixos_config
 
@@ -2126,6 +2144,7 @@ install_nixos() {
 boot.swraid = {
   enable = true;
   mdadmConf = ''
+MAILADDR root
 $md_conf
   '';
 };
@@ -2152,12 +2171,10 @@ EOF
     if [ "$enable_bbr" = 1 ]; then
         nix_bbr=$(
             cat <<'EOF'
-boot.kernel.sysctl = {
-  "net.core.default_qdisc" = "fq";
-  "net.ipv4.tcp_congestion_control" = "bbr";
-  "net.ipv4.tcp_mtu_probing" = 1;
-  "net.ipv4.tcp_slow_start_after_idle" = 0;
-};
+boot.kernel.sysctl."net.core.default_qdisc" = "fq";
+boot.kernel.sysctl."net.ipv4.tcp_congestion_control" = "bbr";
+boot.kernel.sysctl."net.ipv4.tcp_mtu_probing" = 1;
+boot.kernel.sysctl."net.ipv4.tcp_slow_start_after_idle" = 0;
 EOF
         )
     fi
@@ -2174,12 +2191,25 @@ systemd.services.reinstall-user-cmd = {
   after = [ "network-online.target" ];
   wants = [ "network-online.target" ];
   wantedBy = [ "multi-user.target" ];
+  path = [
+    pkgs.coreutils
+    pkgs.bash
+    pkgs.curl
+    pkgs.gnugrep
+    pkgs.gnused
+    pkgs.gawk
+  ];
   unitConfig.ConditionPathExists = "!/var/lib/reinstall-user-cmd.done";
   serviceConfig = {
     Type = "oneshot";
     RemainAfterExit = true;
-    ExecStart = "/bin/sh -c '/bin/sh /etc/nixos/reinstall-user-cmd.sh && mkdir -p /var/lib && touch /var/lib/reinstall-user-cmd.done'";
   };
+  script = ''
+    export PATH="/run/current-system/sw/bin:$PATH"
+    bash /etc/nixos/reinstall-user-cmd.sh
+    mkdir -p /var/lib
+    touch /var/lib/reinstall-user-cmd.done
+  '';
 };
 EOF
         )
@@ -2286,10 +2316,7 @@ EOF
         )
     fi
 
-    # hostname
-    if [ -n "$hostname" ]; then
-        nix_hostname="networking.hostName = \"$hostname\";"
-    fi
+    # hostname 已由 create_nixos_network_config() 在 networking = { ... } 中设置
 
     if is_tencent_cloud; then
         # 不能用 /bin/sh 和 /bin/echo
@@ -2313,7 +2340,6 @@ EOF
 ############### Add by reinstall.sh ###############
 $nix_bootloader
 $nix_swraid
-$nix_hostname
 $nix_timezone
 $nix_bbr
 $nix_fail2ban
@@ -2372,7 +2398,7 @@ EOF
     show_nixos_config
 
     # 安装系统
-    nixos-install --root /os --no-root-passwd -j $threads
+    nixos-install --root /os --no-root-passwd -j $threads || nixos-install --root /os --no-root-passwd -j 1
 
     if is_efi && is_use_raid; then
         sync_raid_efi_trans /os efi nixos
@@ -2559,6 +2585,9 @@ apply_timezone() {
         else
             chroot "$os_dir" systemd-firstboot --timezone="$tz"
         fi
+        if [ -f "$os_dir/etc/timezone" ]; then
+            echo "$tz" >"$os_dir/etc/timezone"
+        fi
     elif [ -f "$os_dir/usr/share/zoneinfo/$tz" ]; then
         ln -sf "/usr/share/zoneinfo/$tz" "$os_dir/etc/localtime"
         echo "$tz" >"$os_dir/etc/timezone"
@@ -2577,6 +2606,9 @@ net.ipv4.tcp_slow_start_after_idle = 0
 EOF
     if [ -f "$os_dir/etc/alpine-release" ]; then
         chroot "$os_dir" rc-update add sysctl boot || true
+    else
+        mkdir -p "$os_dir/etc/modules-load.d"
+        echo 'tcp_bbr' >"$os_dir/etc/modules-load.d/99-bbr.conf"
     fi
 }
 
@@ -2614,29 +2646,56 @@ apply_fail2ban() {
     local os_dir=$1
     [ "$enable_fail2ban" = 1 ] || return 0
     local port=${ssh_port:-22}
-    if [ -f "$os_dir/etc/alpine-release" ]; then
-        chroot "$os_dir" apk add fail2ban || return 0
-    elif is_have_cmd_on_disk "$os_dir" apt-get; then
-        chroot_apt_install "$os_dir" fail2ban || return 0
-    elif is_have_cmd_on_disk "$os_dir" pacman; then
-        chroot "$os_dir" pacman -S --noconfirm fail2ban || return 0
-    elif is_have_cmd_on_disk "$os_dir" dnf; then
-        chroot "$os_dir" dnf install -y fail2ban || return 0
-    elif is_have_cmd_on_disk "$os_dir" yum; then
-        chroot "$os_dir" yum install -y fail2ban || return 0
-    elif is_have_cmd_on_disk "$os_dir" zypper; then
-        chroot "$os_dir" zypper --non-interactive install fail2ban || return 0
-    else
-        return 0
+    local has_resolv_bak=0 rc=0
+    if [ -e "$os_dir/etc/resolv.conf" ] || [ -L "$os_dir/etc/resolv.conf" ]; then
+        if cp -a "$os_dir/etc/resolv.conf" "$os_dir/etc/resolv.conf.f2b.bak" 2>/dev/null; then
+            has_resolv_bak=1
+        fi
     fi
+    rm -f "$os_dir/etc/resolv.conf"
+    cp /etc/resolv.conf "$os_dir/etc/resolv.conf" 2>/dev/null || true
+
+    if [ -f "$os_dir/etc/alpine-release" ]; then
+        chroot "$os_dir" apk add fail2ban || rc=1
+    elif is_have_cmd_on_disk "$os_dir" apt-get; then
+        chroot_apt_install "$os_dir" fail2ban python3-systemd || chroot_apt_install "$os_dir" fail2ban || rc=1
+    elif is_have_cmd_on_disk "$os_dir" pacman; then
+        chroot "$os_dir" pacman -S --noconfirm fail2ban || rc=1
+    elif is_have_cmd_on_disk "$os_dir" dnf; then
+        chroot "$os_dir" dnf install -y fail2ban ||
+            { { chroot "$os_dir" dnf install -y epel-release ||
+                chroot "$os_dir" dnf install -y 'oracle-epel-release-el*'; } &&
+                chroot "$os_dir" dnf install -y fail2ban; } ||
+            rc=1
+    elif is_have_cmd_on_disk "$os_dir" yum; then
+        chroot "$os_dir" yum install -y fail2ban ||
+            { { chroot "$os_dir" yum install -y epel-release ||
+                chroot "$os_dir" yum install -y 'oracle-epel-release-el*'; } &&
+                chroot "$os_dir" yum install -y fail2ban; } ||
+            rc=1
+    elif is_have_cmd_on_disk "$os_dir" zypper; then
+        chroot "$os_dir" zypper --non-interactive install fail2ban || rc=1
+    else
+        rc=1
+    fi
+
+    rm -f "$os_dir/etc/resolv.conf"
+    if [ "$has_resolv_bak" = 1 ]; then
+        mv "$os_dir/etc/resolv.conf.f2b.bak" "$os_dir/etc/resolv.conf"
+    fi
+    [ "$rc" = 0 ] || return 0
+    open_firewall_ssh_port "$os_dir" "$port"
     if [ -f "$os_dir/etc/fail2ban/fail2ban.conf" ]; then
         grep -qs '^allowipv6' "$os_dir/etc/fail2ban/fail2ban.conf" ||
             sed -i '/^\[Definition\]/a allowipv6 = auto' "$os_dir/etc/fail2ban/fail2ban.conf"
     fi
     mkdir -p "$os_dir/etc/fail2ban/jail.d"
     if [ -f "$os_dir/etc/alpine-release" ]; then
-        printf '%s\n' '[sshd]' 'enabled = true' "port = $port" \
+        printf '%s\n' '[sshd]' 'enabled = true' 'backend = polling' 'logpath = /var/log/messages' "port = $port" \
             >"$os_dir/etc/fail2ban/jail.d/reinstall-sshd.conf"
+        mkdir -p "$os_dir/var/log"
+        [ -e "$os_dir/var/log/messages" ] || : >"$os_dir/var/log/messages"
+        chroot "$os_dir" rc-update add syslog boot || true
         chroot "$os_dir" rc-update add fail2ban default || true
     else
         printf '%s\n' '[sshd]' 'enabled = true' 'backend = systemd' "port = $port" \
@@ -2915,8 +2974,8 @@ EOF
         if is_use_raid; then
             mdadm --detail --scan >$os_dir/etc/mdadm.conf
             if [ -f $os_dir/etc/mkinitcpio.conf ] &&
-                ! grep -q 'mdadm_udev' $os_dir/etc/mkinitcpio.conf; then
-                sed -i -E 's/^(HOOKS=\(.*)\bfilesystems\b/\1mdadm_udev filesystems/' $os_dir/etc/mkinitcpio.conf
+                ! grep -Eq '^HOOKS=\(([^)]*[[:space:]])?mdadm_udev([[:space:]]|\))' $os_dir/etc/mkinitcpio.conf; then
+                sed -i -E 's/^(HOOKS=\(([^)]*[[:space:]])?)filesystems([[:space:]\)]|$)/\1mdadm_udev filesystems\3/' $os_dir/etc/mkinitcpio.conf
             fi
             chroot $os_dir mkinitcpio -P
         fi
@@ -3196,6 +3255,14 @@ EOF
     fi
     ttys_cmdline=$(get_ttys console=)
     echo GRUB_CMDLINE_LINUX=\"\$GRUB_CMDLINE_LINUX $ttys_cmdline\" >>$file
+    if [ "$distro" = arch ] && [ "$(uname -m)" = aarch64 ]; then
+        if [ -f "$os_dir/boot/Image" ] && [ -f "$os_dir/boot/initramfs-linux.img" ] && [ ! -e "$os_dir/boot/initramfs-Image.img" ]; then
+            ln -sf initramfs-linux.img "$os_dir/boot/initramfs-Image.img"
+        fi
+        if [ -f "$os_dir/boot/Image" ] && [ -f "$os_dir/boot/initramfs-linux-fallback.img" ] && [ ! -e "$os_dir/boot/initramfs-Image-fallback.img" ]; then
+            ln -sf initramfs-linux-fallback.img "$os_dir/boot/initramfs-Image-fallback.img"
+        fi
+    fi
     chroot $os_dir grub-mkconfig -o /boot/grub/grub.cfg
 
     # fstab
@@ -3507,6 +3574,7 @@ wipe_raid_disks() {
         if [ "$total_mb" -gt 4 ]; then
             dd if=/dev/zero of="/dev/$d" bs=1M seek=$((total_mb - 2)) count=2 conv=fsync 2>/dev/null || true
         fi
+        is_have_cmd partprobe && partprobe "/dev/$d" 2>/dev/null || true
     done
     update_part
 }
@@ -3532,6 +3600,79 @@ format_fs() {
         error_and_exit "Unsupported filesystem: $fstype"
         ;;
     esac
+}
+
+clear_md_raid_lbs_compat() {
+    local dev sb_file out status ev_patch csum_oct verify
+    local awk_prog='
+    { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+    END {
+        if (n < 256) { print "bad"; exit }
+        magic = b[0] + b[1]*256 + b[2]*65536 + b[3]*16777216
+        maj   = b[4] + b[5]*256 + b[6]*65536 + b[7]*16777216
+        mdev  = b[220] + b[221]*256 + b[222]*65536 + b[223]*16777216
+        sz    = 256 + mdev * 2
+        if (magic != 2838187772 || maj != 1 || sz < 256 || sz > 4096 || n < sz) { print "bad"; exit }
+        csum = b[216] + b[217]*256 + b[218]*65536 + b[219]*16777216
+        lbs  = b[224] + b[225]*256 + b[226]*65536 + b[227]*16777216
+        evlo = b[200] + b[201]*256 + b[202]*65536 + b[203]*16777216
+        evhi = b[204] + b[205]*256 + b[206]*65536 + b[207]*16777216
+        sum = 0
+        for (p = 0; p + 4 <= sz; p += 4) {
+            if (p == 216) continue
+            sum += b[p] + b[p+1]*256 + b[p+2]*65536 + b[p+3]*16777216
+        }
+        if (sz % 4 == 2) sum += b[sz-2] + b[sz-1]*256
+        hi = int(sum / 4294967296); lo = sum - hi * 4294967296
+        calc = lo + hi; if (calc >= 4294967296) calc -= 4294967296
+        if (calc != csum) { print "bad"; exit }
+        if (lbs == 0 && (evlo + evhi) > 0) { print "skip"; exit }
+        ev_patch = 0
+        if (evlo == 0 && evhi == 0) { b[200] = 1; ev_patch = 1 }
+        b[224] = 0; b[225] = 0; b[226] = 0; b[227] = 0
+        sum = 0
+        for (p = 0; p + 4 <= sz; p += 4) {
+            if (p == 216) continue
+            sum += b[p] + b[p+1]*256 + b[p+2]*65536 + b[p+3]*16777216
+        }
+        if (sz % 4 == 2) sum += b[sz-2] + b[sz-1]*256
+        hi = int(sum / 4294967296); lo = sum - hi * 4294967296
+        nc = lo + hi; if (nc >= 4294967296) nc -= 4294967296
+        c0 = nc % 256; nc = int(nc / 256)
+        c1 = nc % 256; nc = int(nc / 256)
+        c2 = nc % 256; c3 = int(nc / 256)
+        printf "patch %d %03o %03o %03o %03o\n", ev_patch, c0, c1, c2, c3
+    }'
+    for dev in "$@"; do
+        sb_file=$(mktemp)
+        dd if="$dev" of="$sb_file" bs=512 skip=8 count=8 2>/dev/null
+        out=$( (od -An -tu1 -v "$sb_file" 2>/dev/null || hexdump -v -e '1/1 "%u "' "$sb_file") | awk "$awk_prog")
+        set -- $out
+        status=${1:-}
+        if [ "$status" = "bad" ] || [ -z "$status" ]; then
+            rm -f "$sb_file"
+            echo "error: invalid v1.2 superblock on $dev" >&2
+            return 1
+        fi
+        if [ "$status" = "skip" ]; then
+            rm -f "$sb_file"
+            continue
+        fi
+        ev_patch=$2
+        c0=$3; c1=$4; c2=$5; c3=$6
+        [ "$ev_patch" = "1" ] && printf '\001\000\000\000' | dd of="$sb_file" bs=1 seek=200 conv=notrunc 2>/dev/null
+        printf "\\$c0\\$c1\\$c2\\$c3" | dd of="$sb_file" bs=1 seek=216 conv=notrunc 2>/dev/null
+        printf '\000\000\000\000' | dd of="$sb_file" bs=1 seek=224 conv=notrunc 2>/dev/null
+        verify=$( (od -An -tu1 -v "$sb_file" 2>/dev/null || hexdump -v -e '1/1 "%u "' "$sb_file") | awk "$awk_prog")
+        if [ "$verify" != "skip" ]; then
+            rm -f "$sb_file"
+            echo "error: failed to verify patched v1.2 superblock on $dev ($verify)" >&2
+            return 1
+        fi
+        dd if="$sb_file" of="$dev" bs=512 seek=8 count=8 conv=notrunc 2>/dev/null
+        rm -f "$sb_file"
+    done
+    sync
 }
 
 setup_md_raid() {
@@ -3569,6 +3710,11 @@ setup_md_raid() {
         boot_parts="$boot_parts $(part_dev "$d" 2)"
         root_parts="$root_parts $(part_dev "$d" 3)"
     done
+    sync
+    for d in $disks; do
+        is_have_cmd partprobe && partprobe "/dev/$d" 2>/dev/null || true
+        is_have_cmd partx && partx -u "/dev/$d" 2>/dev/null || true
+    done
     update_part
 
     if is_efi; then
@@ -3580,6 +3726,15 @@ setup_md_raid() {
 
     mdadm --create /dev/md0 --run --force --level=1 --metadata=1.2 --raid-devices="$count" $boot_parts
     mdadm --create /dev/md1 --run --force --level="$raid" --metadata=1.2 --raid-devices="$count" $root_parts
+    if [ -e /sys/block/md0/md/logical_block_size ] || [ -e /sys/block/md1/md/logical_block_size ]; then
+        info "Clear MD v1.2 LBS field for <= 6.18 kernel compatibility"
+        mdadm --stop /dev/md0
+        mdadm --stop /dev/md1
+        clear_md_raid_lbs_compat $boot_parts $root_parts
+        mdadm --assemble /dev/md0 $boot_parts
+        mdadm --assemble /dev/md1 $root_parts
+        info "MD LBS after compat fix: md0=$(cat /sys/block/md0/md/logical_block_size 2>/dev/null || echo n/a) md1=$(cat /sys/block/md1/md/logical_block_size 2>/dev/null || echo n/a)"
+    fi
     mkfs.ext4 -F $ext4_opts /dev/md0
     format_fs "$root_fs" /dev/md1 "$ext4_opts"
 
@@ -3604,8 +3759,15 @@ sync_raid_efi_trans() {
     apk add lsblk dosfstools efibootmgr
     for rel in \
         "EFI/$label_prefix/shimx64.efi" \
+        "EFI/$label_prefix/shimaa64.efi" \
         "EFI/$label_prefix/grubx64.efi" \
         "EFI/$label_prefix/grubaa64.efi" \
+        "EFI/GRUB/grubx64.efi" \
+        "EFI/GRUB/grubaa64.efi" \
+        "EFI/grub/grubx64.efi" \
+        "EFI/grub/grubaa64.efi" \
+        "EFI/systemd/systemd-bootx64.efi" \
+        "EFI/systemd/systemd-bootaa64.efi" \
         "EFI/BOOT/BOOTX64.EFI" \
         "EFI/boot/bootx64.efi" \
         "EFI/BOOT/BOOTAA64.EFI" \
@@ -3615,12 +3777,21 @@ sync_raid_efi_trans() {
             break
         fi
     done
+    if [ -z "$loader" ]; then
+        local _found_efi
+        _found_efi=$(find "$efi_src" -maxdepth 3 -type f -iname '*.efi' 2>/dev/null | head -n1 || true)
+        if [ -n "$_found_efi" ]; then
+            loader=$(printf '\\%s' "$(echo "${_found_efi#"${efi_src%/}/"}" | tr '/' '\\')")
+        fi
+    fi
 
     primary_bootnum=$(efibootmgr 2>/dev/null | awk -v lbl="$label_prefix" '
-        /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
-            name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
-            if (tolower(name) == tolower(lbl)) { print substr($1, 5, 4); exit }
+        /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]/ {
+            name=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+            l=tolower(lbl); n=tolower(name)
+            if (n == l || (l == "nixos" && n == "linux boot manager") || ((l == "arch" || l == "gentoo" || l == "aosc") && n == "grub")) { print substr($1, 5, 4); exit }
         }')
+    info "Sync RAID EFI ($label_prefix): primary=$primary loader=${loader:-none} primary_bootnum=${primary_bootnum:-none}"
 
     mkdir -p "$mnt_tmp"
     for sec in $disks; do
@@ -3630,22 +3801,24 @@ sync_raid_efi_trans() {
         [ -n "$esp_dev" ] || esp_dev=$(part_dev "$sec" 1)
         [ -b "$esp_dev" ] || continue
         umount "$esp_dev" 2>/dev/null || true
-        mkfs.fat -F 32 "$esp_dev" >/dev/null 2>&1 || continue
-        if mount "$esp_dev" "$mnt_tmp" 2>/dev/null; then
+        mkfs.fat -F 32 "$esp_dev" >/dev/null || { echo "warn: mkfs.fat failed on $esp_dev"; continue; }
+        if mount "$esp_dev" "$mnt_tmp"; then
             cp -a "$efi_src/." "$mnt_tmp/"
             sync
             umount "$mnt_tmp" 2>/dev/null || true
+        else
+            echo "warn: mount failed on $esp_dev"
         fi
         if [ -n "$loader" ]; then
             part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
             for old_num in $(efibootmgr 2>/dev/null | awk -v lbl="${label_prefix}-${sec}" '
-                /^Boot[0-9A-Fa-f]{4}\*?[[:space:]]/ {
-                    name=$0; sub(/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
+                /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]/ {
+                    name=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
                     if (tolower(name) == tolower(lbl)) print substr($1, 5, 4)
                 }'); do
                 efibootmgr -b "$old_num" -B >/dev/null 2>&1 || true
             done
-            efibootmgr -c -d "/dev/$sec" -p "$part_num" -L "${label_prefix}-${sec}" -l "$loader" >/dev/null 2>&1 || true
+            efibootmgr -c -d "/dev/$sec" -p "$part_num" -L "${label_prefix}-${sec}" -l "$loader" || echo "warn: efibootmgr -c failed on /dev/$sec ($esp_dev)"
         fi
     done
     rmdir "$mnt_tmp" 2>/dev/null || true
@@ -3672,9 +3845,19 @@ create_part() {
 
     # 清除分区表
     # https://github.com/bin456789/reinstall/issues/638
-    apk add wipefs
-    wipefs -a -f /dev/$xda
-    apk del wipefs
+    if ! is_use_raid; then
+        if grep -qs 'active' /proc/mdstat || ls /dev/md[0-9]* >/dev/null 2>&1; then
+            apk add mdadm
+            mdadm --stop --scan 2>/dev/null || true
+            for md in /dev/md[0-9]* /dev/md/*; do
+                [ -e "$md" ] || continue
+                mdadm --stop "$md" 2>/dev/null || true
+            done
+        fi
+        apk add wipefs
+        wipefs -a -f /dev/$xda
+        apk del wipefs
+    fi
 
     # 下面用 dd 擦除 bios_grub 分区
     # 因为硬盘同时存在 efi bios_grub 分区时
@@ -5515,11 +5698,21 @@ change_ssh_conf_for_password_login() {
     fi
 }
 
+open_firewall_ssh_port() {
+    local os_dir=$1
+    local port=$2
+    [ -n "$port" ] && [ "$port" != 22 ] || return 0
+    if is_have_cmd_on_disk "$os_dir" firewall-offline-cmd; then
+        chroot "$os_dir" firewall-offline-cmd --add-port="${port}/tcp" || true
+    fi
+}
+
 change_ssh_port() {
     local os_dir=$1
     local ssh_port=$2
 
     change_ssh_conf_if_different "$os_dir" Port "$ssh_port"
+    open_firewall_ssh_port "$os_dir" "$ssh_port"
 }
 
 # 暂时用不着
@@ -5769,6 +5962,15 @@ connect_qcow() {
     while ! blkid /dev/nbd0; do
         echo "Waiting for qcow file to be mounted..."
         sleep 5
+    done
+    mdev -sf 2>/dev/null || true
+    for _p in /sys/block/nbd0/nbd0p*; do
+        [ -f "$_p/dev" ] || continue
+        _name=${_p##*/}
+        if [ ! -b "/dev/$_name" ]; then
+            IFS=: read -r _maj _min <"$_p/dev"
+            mknod "/dev/$_name" b "$_maj" "$_min" 2>/dev/null || true
+        fi
     done
 }
 
@@ -6691,7 +6893,9 @@ EOF
         [ "$root_fs" = btrfs ] && extra_pkgs="$extra_pkgs btrfs-progs"
         if is_use_raid; then
             extra_pkgs="$extra_pkgs mdadm"
-            is_efi && extra_pkgs="$extra_pkgs dosfstools efibootmgr"
+            if is_efi; then
+                extra_pkgs="$extra_pkgs dosfstools efibootmgr"
+            fi
         fi
         [ -n "$extra_pkgs" ] && chroot_apt_install $os_dir $extra_pkgs
         if is_use_raid; then
@@ -6864,17 +7068,22 @@ EOF
 
     # 使用目标系统的格式化程序
     # centos8 如果用alpine格式化xfs，grub2-mkconfig和grub2里面都无法识别xfs分区
-    local target_os_dev="/dev/$(xda os)"
+    local target_os_dev=""
     local target_boot_dev=""
     local target_efi_dev=""
-    is_efi && target_efi_dev="${dev_efi:-/dev/$(xda efi)}"
+    if is_efi; then
+        target_efi_dev="${dev_efi:-}"
+        [ -n "$target_efi_dev" ] || target_efi_dev="/dev/$(xda efi)"
+    fi
     if [ "$distro" = ubuntu ] && is_use_raid; then
         target_os_dev="$dev_os"
         target_boot_dev="$dev_boot"
     elif [ "$distro" = ubuntu ] && [ "$root_fs" != ext4 ]; then
+        target_os_dev="/dev/$(xda os)"
         target_boot_dev="$dev_boot"
         format_fs "$root_fs" "$target_os_dev"
     else
+        target_os_dev="/dev/$(xda os)"
         mount_nouuid /dev/$os_part /nbd/
         mount_pseudo_fs /nbd/
         case "$os_part_fstype" in
@@ -7267,8 +7476,8 @@ mount_part_basic_layout() {
     # 挂载系统分区
     # 如果安装了 util-linux，可以自动识别文件系统类型
     local t_opts=
-    local target_os_dev=${dev_os:-/dev/$(xda os)}
-    local target_efi_dev=${dev_efi:-/dev/$(xda efi)}
+    local target_os_dev="${dev_os:-}"
+    [ -n "$target_os_dev" ] || target_os_dev="/dev/$(xda os)"
     if [ -n "$os_fs" ]; then
         t_opts="-t $os_fs"
     fi
@@ -7283,6 +7492,8 @@ mount_part_basic_layout() {
 
     # 挂载 efi 分区
     if is_efi; then
+        local target_efi_dev="${dev_efi:-}"
+        [ -n "$target_efi_dev" ] || target_efi_dev="/dev/$(xda efi)"
         mkdir -p "$efi_dir"
         mount -t vfat -o umask=077 "$target_efi_dev" "$efi_dir"
     fi

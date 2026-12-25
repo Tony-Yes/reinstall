@@ -308,12 +308,14 @@ is_boot_in_separate_partition() {
             mount | grep -q ' on /limine type ' ||
             mount | grep -q ' on /boot/limine type '
     else
-        local mount_point
+        local mount_point root_dev boot_dev
         mount_point=$(get_root_of_mount_point_for_path "$target_cfg")
         if [ -z "$mount_point" ]; then
             error_and_exit "Mount point not found for $target_cfg"
         fi
-        [ "$mount_point" != / ]
+        root_dev=$(df -P / | tail -1 | awk '{print $1}')
+        boot_dev=$(df -P "$mount_point" | tail -1 | awk '{print $1}')
+        [ "$mount_point" != / ] && [ "$boot_dev" != "$root_dev" ]
     fi
 }
 
@@ -3224,13 +3226,56 @@ find_main_disk() {
                 # 因为 hd1 还没“醒”，GRUB 自然无法拼凑出完整的 md1 阵列，导致无法识别文件系统。
 
                 # 使用 nativedisk 可以强制 grub 识别所有硬盘?
-                info false "Multiple disks found for root partition:"
-                echo '-----'
-                printf "%s\n" "$xdas"
-                echo '-----'
-                read -r -p "Select a disk to install: " xda
-                if ! grep -Fqx "$xda" <<<"$xdas"; then
-                    error_and_exit "Invalid Input."
+                if [ -n "$raid" ] || [ -n "$_pre_raid" ]; then
+                    local _first_rd _mp _mp_src _mp_disks _boot_cur _cur_uuid _cur_disk
+                    if [ -n "${raid_disks:-${_pre_raid_disks:-}}" ]; then
+                        _first_rd=$(printf '%s' "${raid_disks:-$_pre_raid_disks}" | cut -d',' -f1)
+                        _first_rd=${_first_rd##*/dev/}
+                        if [ -n "$_first_rd" ] && grep -Fqx "$_first_rd" <<<"$xdas"; then
+                            xda=$_first_rd
+                        fi
+                    fi
+                    if [ -z "$xda" ]; then
+                        for _mp in /boot/efi /efi /boot; do
+                            if [ -d "$_mp" ]; then
+                                ls "$_mp" >/dev/null 2>&1 || true
+                            fi
+                            _mp_src=$(mount | awk -v mp="$_mp" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
+                            if [ -n "$_mp_src" ]; then
+                                _mp_disks=$(lsblk -rn --inverse "$_mp_src" 2>/dev/null | grep -w disk | awk '{print $1}' | sort -u)
+                                if [ -n "$_mp_disks" ] && [ "$(wc -l <<<"$_mp_disks")" -eq 1 ] && grep -Fqx "$_mp_disks" <<<"$xdas"; then
+                                    xda=$_mp_disks
+                                    break
+                                fi
+                            fi
+                        done
+                    fi
+                    if [ -z "$xda" ] && [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1; then
+                        _boot_cur=$(efibootmgr 2>/dev/null | awk -F': ' '/^BootCurrent:/{gsub(/[^0-9A-Fa-f]/,"",$2); print toupper($2); exit}')
+                        if [ -n "$_boot_cur" ]; then
+                            _cur_uuid=$(efibootmgr 2>/dev/null | awk -v id="Boot${_boot_cur}" 'toupper($1) ~ "^" toupper(id) "\\*?$" {
+                                if (match($0, /HD\([^,]+,GPT,[^,]+,/)) {
+                                    s=substr($0, RSTART, RLENGTH); split(s, a, ","); print tolower(a[3]); exit
+                                }
+                            }')
+                            if [ -n "$_cur_uuid" ]; then
+                                _cur_disk=$(lsblk -rn -o PKNAME,PARTUUID 2>/dev/null | awk -v u="$_cur_uuid" 'tolower($2)==u && $1!="" {print $1; exit}')
+                                if [ -n "$_cur_disk" ] && grep -Fqx "$_cur_disk" <<<"$xdas"; then
+                                    xda=$_cur_disk
+                                fi
+                            fi
+                        fi
+                    fi
+                    [ -n "$xda" ] || xda=$(head -n1 <<<"$xdas")
+                else
+                    info false "Multiple disks found for root partition:"
+                    echo '-----'
+                    printf "%s\n" "$xdas"
+                    echo '-----'
+                    read -r -p "Select a disk to install: " xda
+                    if ! grep -Fqx "$xda" <<<"$xdas"; then
+                        error_and_exit "Invalid Input."
+                    fi
                 fi
             fi
         fi
@@ -3842,8 +3887,12 @@ install_grub_win() {
 get_root_of_mount_point_for_path() {
     local path="$1"
 
+    while [ ! -e "$path" ] && [ "$path" != "/" ] && [ "$path" != "." ]; do
+        path=$(dirname "$path")
+    done
+
     if ! [ -e "$path" ]; then
-        error_and_exit "Path not found: $path"
+        error_and_exit "Path not found: $1"
     fi
 
     df "$path" | tail -1 | awk '{print $6}' | grep .
@@ -4358,9 +4407,9 @@ EOF
     curl -LO "$confhome/get-xda.sh"
     curl -LO "$confhome/ttys.sh"
     local script_dir
-    script_dir=$(dirname "$(readlink -f "$0")")
+    script_dir=$(dirname "$(readlink -f "$0" 2>/dev/null || true)" 2>/dev/null || true)
     for helper in raid-clean.sh raid-efi-sync.sh; do
-        if [ -f "$script_dir/$helper" ]; then
+        if [ -n "$script_dir" ] && [ -f "$script_dir/$helper" ]; then
             cp -f "$script_dir/$helper" "$helper"
         else
             curl -LO "$confhome/$helper"
@@ -5125,6 +5174,7 @@ remove_exist_reinstall_efi_dir() {
     for dir in $dirs; do
         rm -f "$dir/reinstall-vmlinuz"
         rm -f "$dir/reinstall-initrd"
+        rm -f "$dir/reinstall-firmware"
     done
     find $dirs -type f \
         \( -ipath '*/EFI/reinstall/grubx64.efi' \
@@ -5255,8 +5305,8 @@ remove_exist_reinstall_entry_by_mark() {
 remove_exist_reinstall() {
     info "remove exist reinstall"
 
-    rm -f /reinstall-vmlinuz /reinstall-initrd
-    rm -f /boot/reinstall-vmlinuz /boot/reinstall-initrd
+    rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware
+    rm -f /boot/reinstall-vmlinuz /boot/reinstall-initrd /boot/reinstall-firmware
     rm -f /boot/limine/reinstall-vmlinuz /boot/limine/reinstall-initrd
     rm -f /limine/reinstall-vmlinuz /limine/reinstall-initrd
     if is_in_windows; then
@@ -5579,6 +5629,24 @@ done
 mkdir_clear "$tmp"
 init_basearch
 init_confhome
+for ((_i = 0; _i < ${#OPTS2_ARR[@]}; _i++)); do
+    case "${OPTS2_ARR[_i]}" in
+    --target-disk)
+        if [ -n "${OPTS2_ARR[_i + 1]:-}" ]; then
+            _pre_xda=${OPTS2_ARR[_i + 1]##*/dev/}
+            [ -b "/dev/$_pre_xda" ] && xda=$_pre_xda
+        fi
+        ;;
+    --raid)
+        _pre_raid=1
+        ;;
+    --raid-disks)
+        if [ -n "${OPTS2_ARR[_i + 1]:-}" ]; then
+            _pre_raid_disks=${OPTS2_ARR[_i + 1]}
+        fi
+        ;;
+    esac
+done
 init_bootloader_facts
 
 if [ "$distro" = reset ]; then
@@ -6106,8 +6174,7 @@ resolve_default_timezone() {
     [ -z "$user_timezone" ] || return 0
     local tz="" raw=""
     if ! is_in_windows; then
-        [ -f /etc/timezone ] && tz=$(head -n1 /etc/timezone 2>/dev/null | tr -d '\r' | trim)
-        if [ -z "$tz" ] && [ -e /etc/localtime ]; then
+        if [ -e /etc/localtime ]; then
             raw=$(readlink -f /etc/localtime 2>/dev/null || true)
             case "$raw" in
             */zoneinfo/*) tz=${raw#*/zoneinfo/} ;;
@@ -6115,6 +6182,9 @@ resolve_default_timezone() {
         fi
         if [ -z "$tz" ] && command -v timedatectl >/dev/null 2>&1; then
             tz=$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '\r' | trim)
+        fi
+        if [ -z "$tz" ] && [ -f /etc/timezone ]; then
+            tz=$(head -n1 /etc/timezone 2>/dev/null | tr -d '\r' | trim)
         fi
         if [ -n "$tz" ] && grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
             user_timezone=$tz
@@ -6240,6 +6310,34 @@ if is_need_boot_vmlinuz; then
         fi
     fi
 
+    # UEFI 下优先将安装内核/initrd 放入主盘 EFI 分区（避免 RAID 0 等快速路径 BootNext 找不到内核）
+    efi_copy_dir=
+    if is_efi && ! is_in_windows; then
+        _need_kb=$(du -k /reinstall-vmlinuz 2>/dev/null | awk '{s+=$1} END{print s+0}')
+        if is_have_initrd && [ -f /reinstall-initrd ]; then
+            _need_kb=$((_need_kb + $(du -k /reinstall-initrd 2>/dev/null | awk '{print $1+0}')))
+        fi
+        if is_use_firmware && [ -f /reinstall-firmware ]; then
+            _need_kb=$((_need_kb + $(du -k /reinstall-firmware 2>/dev/null | awk '{print $1+0}')))
+        fi
+        _need_kb=$((_need_kb + 16384))
+        _efi_mp=$(get_root_of_mount_point_for_path "$(dirname "$target_cfg")")
+        _cands="$_efi_mp"
+        _root_dev=$(df -P / 2>/dev/null | awk 'NR==2{print $1}')
+        _boot_dev=$(df -P /boot 2>/dev/null | awk 'NR==2{print $1}')
+        if [ -n "$_boot_dev" ] && [ "$_boot_dev" != "$_root_dev" ]; then
+            _cands="$_cands /boot"
+        fi
+        for _cand in $_cands; do
+            [ -n "$_cand" ] && [ -d "$_cand" ] || continue
+            _avail_kb=$(df -Pk "$_cand" 2>/dev/null | awk 'NR==2{print $4+0}')
+            if [ "${_avail_kb:-0}" -ge "$_need_kb" ]; then
+                efi_copy_dir=$_cand
+                break
+            fi
+        done
+    fi
+
     # 找到 /reinstall-vmlinuz /reinstall-initrd 的绝对路径
     if is_in_windows; then
         # dir=/cygwin/
@@ -6253,6 +6351,14 @@ if is_need_boot_vmlinuz; then
         # limine + 单独的 boot/limine 分区
         # 把内核文件放在boot/limine 分区根目录
         elif is_use_local_limine && is_boot_in_separate_partition; then
+            dir=/
+
+        # grub + 单独的 boot 分区 (如 RAID md0 或 xfs/btrfs)
+        elif is_use_local_grub && is_boot_in_separate_partition; then
+            dir=/
+
+        # UEFI 下将内核文件放到 EFI 分区 (或独立 /boot)
+        elif [ -n "$efi_copy_dir" ]; then
             dir=/
 
         else
@@ -6411,6 +6517,10 @@ set timeout_style=menu
 set timeout=5
 menuentry "$(get_entry_name)" --unrestricted {
     $(! is_in_windows && echo 'insmod lvm')
+    $(! is_in_windows && echo 'insmod mdraid1x')
+    $(! is_in_windows && echo 'insmod mdraid09')
+    $(! is_in_windows && echo 'insmod btrfs')
+    $(! is_in_windows && echo 'insmod xfs')
     $(is_os_in_btrfs && echo 'set btrfs_relative_path=n')
     # fedora efi 没有 load_video
     insmod all_video
@@ -6424,6 +6534,18 @@ menuentry "$(get_entry_name)" --unrestricted {
 }
 EOF
         echo '### END reinstall.sh ###' >>$target_cfg
+
+        # 单独的 /boot 分区 (RAID/xfs/btrfs) 时，将引导文件复制到 /boot 并移除 / 下的副本
+        if is_use_local_grub && is_boot_in_separate_partition; then
+            root_dir_of_boot_part=$(get_root_of_mount_point_for_path "$target_cfg")
+            info "copying files to $root_dir_of_boot_part"
+            cp_boot_files_to_dir "$root_dir_of_boot_part"
+            rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware
+        elif [ -n "$efi_copy_dir" ]; then
+            info "copying files to $efi_copy_dir"
+            cp_boot_files_to_dir "$efi_copy_dir"
+            rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware
+        fi
 
         # 设置重启引导项
         if is_use_local_grub; then
