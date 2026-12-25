@@ -2629,13 +2629,17 @@ apply_persistent_swap() {
     [ -n "$target_fs" ] || target_fs=$root_fs
     swapoff "$swapfile" 2>/dev/null || true
     rm -f "$swapfile"
-    if [ "$target_fs" = btrfs ] && command -v btrfs >/dev/null 2>&1 &&
-        btrfs filesystem mkswapfile --size "${user_swap}m" "$swapfile" 2>/dev/null; then
+    if [ "$target_fs" = btrfs ] && {
+        { command -v btrfs >/dev/null 2>&1 && btrfs filesystem mkswapfile --size "${user_swap}m" "$swapfile" 2>/dev/null; } ||
+            chroot "$os_dir" btrfs filesystem mkswapfile --size "${user_swap}m" /swapfile 2>/dev/null
+    }; then
         chmod 0600 "$swapfile"
     else
+        rm -f "$swapfile"
         truncate -s 0 "$swapfile" 2>/dev/null || : >"$swapfile"
-        chattr +C "$swapfile" 2>/dev/null || true
+        chroot "$os_dir" chattr +C /swapfile 2>/dev/null || chattr +C "$swapfile" 2>/dev/null || true
         if [ "$target_fs" = btrfs ]; then
+            chroot "$os_dir" btrfs property set /swapfile compression none 2>/dev/null || true
             dd if=/dev/zero of="$swapfile" bs=1M count="$user_swap" conv=fsync 2>/dev/null
         else
             fallocate -l "${user_swap}M" "$swapfile" 2>/dev/null ||
