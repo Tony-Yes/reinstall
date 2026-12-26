@@ -1521,7 +1521,20 @@ networking = {
 EOF
 
     if [ -n "$hostname" ]; then
-        echo "  hostName = \"$hostname\";" >>$conf_file
+        local nix_host_lower nix_host_short nix_domain
+        nix_host_lower=$(printf '%s' "$hostname" | tr 'A-Z' 'a-z')
+        case "$nix_host_lower" in
+        localhost | localhost.localdomain | "(none)" | none) ;;
+        *.*)
+            nix_host_short=${hostname%%.*}
+            nix_domain=${hostname#*.}
+            echo "  hostName = \"$nix_host_short\";" >>$conf_file
+            [ -n "$nix_domain" ] && echo "  domain = \"$nix_domain\";" >>$conf_file
+            ;;
+        *)
+            echo "  hostName = \"$hostname\";" >>$conf_file
+            ;;
+        esac
     fi
 
     for ethx in $(get_eths); do
@@ -1911,8 +1924,17 @@ install_alpine() {
     # efi grub 添加 fwsetup 条目
     chroot /os update-grub
     if is_efi && is_use_raid; then
+        chroot /os apk add lsblk blkid
+        if [ -f /os/etc/fstab ]; then
+            awk '!/^#/ && $2=="/boot/efi" && $4 !~ /(^|,)nofail(,|$)/ {$4=$4",nofail"} {print}' /os/etc/fstab >/os/etc/fstab.tmp &&
+                cat /os/etc/fstab.tmp >/os/etc/fstab && rm -f /os/etc/fstab.tmp
+        fi
         sync_raid_efi_trans /os boot/efi alpine
     fi
+
+    apply_bbr /os
+    apply_fail2ban /os
+    apply_user_cmd /os
 
     # 是否保留 swap
     if [ -e /os/swapfile ]; then
@@ -1925,9 +1947,6 @@ install_alpine() {
         fi
     fi
 
-    apply_bbr /os
-    apply_fail2ban /os
-    apply_user_cmd /os
     apply_persistent_swap /os
 }
 
@@ -2152,15 +2171,22 @@ EOF
         )
     fi
 
+    if is_efi && is_use_raid; then
+        nix_swraid="$nix_swraid
+fileSystems.\"/efi\".options = lib.mkAfter [ \"nofail\" \"x-systemd.device-timeout=10s\" ];
+system.activationScripts.reinstallSyncEsp.text = ''
+  export PATH=\"\${pkgs.util-linux}/bin:\${pkgs.coreutils}/bin:\${pkgs.gawk}/bin:\${pkgs.gnugrep}/bin:\${pkgs.gnused}/bin:\$PATH\"
+  if [ -x /usr/local/sbin/reinstall-sync-esp ]; then
+    \${pkgs.bash}/bin/sh /usr/local/sbin/reinstall-sync-esp || true
+  fi
+'';"
+    fi
+
     if is_in_china; then
         nix_substituters="nix.settings.substituters = lib.mkForce [ \"$mirror/store\" ];"
     fi
 
     if [ -n "$user_swap" ] && [ "$user_swap" -gt 0 ] 2>/dev/null; then
-        if [ -e /os/swapfile ] && [ "$swap_size" != "$user_swap" ]; then
-            swapoff /os/swapfile 2>/dev/null || true
-            rm -f /os/swapfile
-        fi
         nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $user_swap; } ];"
     elif [ -e /os/swapfile ] && $keep_swap; then
         nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $swap_size; } ];"
@@ -2214,9 +2240,22 @@ systemd.services.reinstall-user-cmd = {
   };
   script = ''
     export PATH="/run/current-system/sw/bin:$PATH"
-    bash /etc/nixos/reinstall-user-cmd.sh
-    mkdir -p /var/lib
-    touch /var/lib/reinstall-user-cmd.done
+    mkdir -p /var/lib /var/log
+    bash /etc/nixos/reinstall-user-cmd.sh >>/var/log/reinstall-user-cmd.log 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      touch /var/lib/reinstall-user-cmd.done
+      rm -f /etc/nixos/reinstall-user-cmd.sh /var/lib/reinstall-user-cmd.tries
+    else
+      tries=$(cat /var/lib/reinstall-user-cmd.tries 2>/dev/null || echo 0)
+      case "$tries" in ""|*[!0-9]*) tries=0 ;; esac
+      tries=$((tries + 1))
+      echo "$tries" >/var/lib/reinstall-user-cmd.tries
+      if [ "$tries" -ge 3 ]; then
+        touch /var/lib/reinstall-user-cmd.done
+      fi
+    fi
+    exit "$rc"
   '';
 };
 EOF
@@ -2434,12 +2473,17 @@ EOF
     umount /nix
     apk del nix
 
-    # swapfile
+    # swapfile (delay teardown until after nixos-install & /nix unmount)
     if [ -e /os/swapfile ]; then
-        if $keep_swap; then
+        if [ -n "$user_swap" ] && [ "$user_swap" -gt 0 ] 2>/dev/null; then
+            if [ "${swap_size:-}" != "$user_swap" ]; then
+                swapoff /os/swapfile 2>/dev/null || swapoff -a 2>/dev/null || true
+                rm -rf /os/swapfile
+            fi
+        elif $keep_swap; then
             :
         else
-            swapoff -a
+            swapoff /os/swapfile 2>/dev/null || swapoff -a 2>/dev/null || true
             rm -rf /os/swapfile
         fi
     fi
@@ -2630,33 +2674,49 @@ apply_persistent_swap() {
     local os_dir=$1
     [ -n "$user_swap" ] && [ "$user_swap" -gt 0 ] 2>/dev/null || return 0
     local swapfile="$os_dir/swapfile"
-    local target_fs
+    local target_fs avail_mb=0 swap_ok=0
     target_fs=$(df -T "$os_dir" 2>/dev/null | awk 'NR==2{print $2}')
     [ -n "$target_fs" ] || target_fs=$root_fs
     swapoff "$swapfile" 2>/dev/null || true
     rm -f "$swapfile"
+    avail_kb=$(df -Pk "$os_dir" 2>/dev/null | awk 'NR==2{print $4}')
+    [ -n "$avail_kb" ] || avail_kb=$(df -k "$os_dir" 2>/dev/null | awk 'NR==2{print $4}')
+    if [ -z "$avail_kb" ] || ! [ "$avail_kb" -ge 0 ] 2>/dev/null; then
+        echo "[WARN] Unable to determine free disk space; skipping swap."
+        return 0
+    fi
+    avail_mb=$((avail_kb / 1024))
+    if [ "$avail_mb" -lt $((user_swap + 512)) ]; then
+        echo "[WARN] Insufficient free space (${avail_mb}M) for ${user_swap}M swapfile (need >= $((user_swap + 512))M); skipping swap."
+        return 0
+    fi
     if [ "$target_fs" = btrfs ] && {
         { command -v btrfs >/dev/null 2>&1 && btrfs filesystem mkswapfile --size "${user_swap}m" "$swapfile" 2>/dev/null; } ||
             chroot "$os_dir" btrfs filesystem mkswapfile --size "${user_swap}m" /swapfile 2>/dev/null
     }; then
-        chmod 0600 "$swapfile"
+        chmod 0600 "$swapfile" && swap_ok=1
     else
         rm -f "$swapfile"
         truncate -s 0 "$swapfile" 2>/dev/null || : >"$swapfile"
         chroot "$os_dir" chattr +C /swapfile 2>/dev/null || chattr +C "$swapfile" 2>/dev/null || true
         if [ "$target_fs" = btrfs ]; then
             chroot "$os_dir" btrfs property set /swapfile compression none 2>/dev/null || true
-            dd if=/dev/zero of="$swapfile" bs=1M count="$user_swap" conv=fsync 2>/dev/null
+            dd if=/dev/zero of="$swapfile" bs=1M count="$user_swap" conv=fsync 2>/dev/null &&
+                chmod 0600 "$swapfile" && mkswap "$swapfile" >/dev/null && swap_ok=1
         else
-            fallocate -l "${user_swap}M" "$swapfile" 2>/dev/null ||
-                dd if=/dev/zero of="$swapfile" bs=1M count="$user_swap" 2>/dev/null
+            { fallocate -l "${user_swap}M" "$swapfile" 2>/dev/null ||
+                dd if=/dev/zero of="$swapfile" bs=1M count="$user_swap" 2>/dev/null; } &&
+                chmod 0600 "$swapfile" && mkswap "$swapfile" >/dev/null && swap_ok=1
         fi
-        chmod 0600 "$swapfile"
-        mkswap "$swapfile"
     fi
-    grep -qs '^/swapfile ' "$os_dir/etc/fstab" || echo '/swapfile none swap sw 0 0' >>"$os_dir/etc/fstab"
-    if [ -f "$os_dir/etc/alpine-release" ]; then
-        chroot "$os_dir" rc-update add swap boot || true
+    if [ "$swap_ok" = 1 ]; then
+        grep -qs '^/swapfile ' "$os_dir/etc/fstab" || echo '/swapfile none swap sw 0 0' >>"$os_dir/etc/fstab"
+        if [ -f "$os_dir/etc/alpine-release" ]; then
+            chroot "$os_dir" rc-update add swap boot || true
+        fi
+    else
+        rm -f "$swapfile"
+        echo "[WARN] Failed to create ${user_swap}M swapfile; /etc/fstab not modified."
     fi
 }
 
@@ -2705,11 +2765,18 @@ apply_fail2ban() {
     if [ "$has_resolv_bak" = 1 ]; then
         mv "$os_dir/etc/resolv.conf.f2b.bak" "$os_dir/etc/resolv.conf"
     fi
-    [ "$rc" = 0 ] || return 0
+    if [ "$rc" != 0 ] || [ ! -x "$os_dir/usr/bin/fail2ban-server" ]; then
+        echo "[WARN] Fail2ban installation failed; SSH protection is NOT enabled."
+        return 0
+    fi
     open_firewall_ssh_port "$os_dir" "$port"
-    if [ -f "$os_dir/etc/fail2ban/fail2ban.conf" ]; then
-        grep -qs '^allowipv6' "$os_dir/etc/fail2ban/fail2ban.conf" ||
-            sed -i '/^\[Definition\]/a allowipv6 = auto' "$os_dir/etc/fail2ban/fail2ban.conf"
+    mkdir -p "$os_dir/etc/fail2ban"
+    if [ -f "$os_dir/etc/fail2ban/fail2ban.local" ] && grep -qs '^\[Definition\]' "$os_dir/etc/fail2ban/fail2ban.local"; then
+        if ! grep -qs '^allowipv6' "$os_dir/etc/fail2ban/fail2ban.local"; then
+            sed -i '/^\[Definition\]/a allowipv6 = auto' "$os_dir/etc/fail2ban/fail2ban.local"
+        fi
+    elif ! grep -qs '^allowipv6' "$os_dir/etc/fail2ban/fail2ban.local" 2>/dev/null; then
+        printf '%s\n' '[Definition]' 'allowipv6 = auto' >>"$os_dir/etc/fail2ban/fail2ban.local"
     fi
     mkdir -p "$os_dir/etc/fail2ban/jail.d"
     if [ -f "$os_dir/etc/alpine-release" ]; then
@@ -2718,7 +2785,7 @@ apply_fail2ban() {
         mkdir -p "$os_dir/var/log"
         [ -e "$os_dir/var/log/messages" ] || : >"$os_dir/var/log/messages"
         chroot "$os_dir" rc-update add syslog boot || true
-        chroot "$os_dir" rc-update add fail2ban default || true
+        chroot "$os_dir" rc-update add fail2ban default || echo "[WARN] Failed to enable fail2ban service."
     else
         local f2b_backend=auto f2b_py
         f2b_py=$(head -n1 "$os_dir/usr/bin/fail2ban-server" 2>/dev/null | sed -n 's|^#!.*\(python[0-9.]*\).*|\1|p')
@@ -2728,7 +2795,7 @@ apply_fail2ban() {
         fi
         printf '%s\n' '[sshd]' 'enabled = true' "backend = $f2b_backend" "port = $port" \
             >"$os_dir/etc/fail2ban/jail.d/reinstall-sshd.conf"
-        chroot "$os_dir" systemctl enable fail2ban || true
+        chroot "$os_dir" systemctl enable fail2ban || echo "[WARN] Failed to enable fail2ban service."
     fi
 }
 
@@ -2742,15 +2809,55 @@ apply_user_cmd() {
         mkdir -p "$os_dir/etc/local.d"
         cat >"$os_dir/etc/local.d/reinstall-user-cmd.start" <<'EOF'
 #!/bin/sh
-/bin/sh /usr/local/sbin/reinstall-user-cmd.sh
+mkdir -p /var/log /var/lib
+if [ -x /bin/bash ]; then
+    /bin/bash /usr/local/sbin/reinstall-user-cmd.sh >>/var/log/reinstall-user-cmd.log 2>&1
+else
+    /bin/sh /usr/local/sbin/reinstall-user-cmd.sh >>/var/log/reinstall-user-cmd.log 2>&1
+fi
 rc=$?
-rm -f /etc/local.d/reinstall-user-cmd.start /usr/local/sbin/reinstall-user-cmd.sh
+if [ "$rc" -eq 0 ]; then
+    rm -f /etc/local.d/reinstall-user-cmd.start /usr/local/sbin/reinstall-user-cmd.sh /var/lib/reinstall-user-cmd.tries
+else
+    tries=$(cat /var/lib/reinstall-user-cmd.tries 2>/dev/null || echo 0)
+    case "$tries" in ""|*[!0-9]*) tries=0 ;; esac
+    tries=$((tries + 1))
+    echo "$tries" >/var/lib/reinstall-user-cmd.tries
+    if [ "$tries" -ge 3 ]; then
+        rm -f /etc/local.d/reinstall-user-cmd.start
+    fi
+fi
 exit $rc
 EOF
         chmod +x "$os_dir/etc/local.d/reinstall-user-cmd.start"
         chroot "$os_dir" rc-update add local default || true
     else
         mkdir -p "$os_dir/etc/systemd/system"
+        cat >"$os_dir/usr/local/sbin/reinstall-user-cmd-run.sh" <<'EOF'
+#!/bin/sh
+mkdir -p /var/log /var/lib
+if [ -x /bin/bash ]; then
+    /bin/bash /usr/local/sbin/reinstall-user-cmd.sh >>/var/log/reinstall-user-cmd.log 2>&1
+else
+    /bin/sh /usr/local/sbin/reinstall-user-cmd.sh >>/var/log/reinstall-user-cmd.log 2>&1
+fi
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    systemctl disable reinstall-user-cmd.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/reinstall-user-cmd.service /usr/local/sbin/reinstall-user-cmd.sh /usr/local/sbin/reinstall-user-cmd-run.sh /var/lib/reinstall-user-cmd.tries
+else
+    tries=$(cat /var/lib/reinstall-user-cmd.tries 2>/dev/null || echo 0)
+    case "$tries" in ""|*[!0-9]*) tries=0 ;; esac
+    tries=$((tries + 1))
+    echo "$tries" >/var/lib/reinstall-user-cmd.tries
+    if [ "$tries" -ge 3 ]; then
+        systemctl disable reinstall-user-cmd.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/reinstall-user-cmd.service
+    fi
+fi
+exit $rc
+EOF
+        chmod 700 "$os_dir/usr/local/sbin/reinstall-user-cmd-run.sh"
         cat >"$os_dir/etc/systemd/system/reinstall-user-cmd.service" <<'EOF'
 [Unit]
 Description=Run reinstall.sh user command once
@@ -2759,7 +2866,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c "/bin/sh /usr/local/sbin/reinstall-user-cmd.sh; rc=$?; systemctl disable reinstall-user-cmd.service >/dev/null 2>&1 || true; rm -f /etc/systemd/system/reinstall-user-cmd.service /usr/local/sbin/reinstall-user-cmd.sh; exit $rc"
+ExecStart=/bin/sh /usr/local/sbin/reinstall-user-cmd-run.sh
 
 [Install]
 WantedBy=multi-user.target
@@ -3302,6 +3409,10 @@ EOF
     # genfstab 会用到 findmnt 等工具
     retry 5 chroot "$alpine_rootfs" apk add util-linux
     chroot "$alpine_rootfs" genfstab -U /parent | sed '/swap/d' >>$os_dir/etc/fstab
+    if is_efi && is_use_raid && [ -f "$os_dir/etc/fstab" ]; then
+        awk '!/^#/ && $2=="/efi" && $4 !~ /(^|,)nofail(,|$)/ {$4=$4",nofail,x-systemd.device-timeout=10s"} {print}' "$os_dir/etc/fstab" >"$os_dir/etc/fstab.tmp" &&
+            cat "$os_dir/etc/fstab.tmp" >"$os_dir/etc/fstab" && rm -f "$os_dir/etc/fstab.tmp"
+    fi
     umount -R "$alpine_rootfs/parent"
     remove_alpine_rootfs "$alpine_rootfs"
 
@@ -3542,7 +3653,123 @@ part_dev() {
     esac
 }
 
+resolve_raid_disks_from_map() {
+    local map_file=$1
+    local cands_file="/tmp/.raid_cands.$$"
+    local orig sz wwn serial ptuuid list="" cand c_name c_sz c_wwn c_serial c_pt f
+    local any_wwn=0 any_serial=0 any_pt=0 tier matches match_name
+    : >"$cands_file"
+    for cand in /sys/block/*; do
+        [ -d "$cand" ] || continue
+        c_name=${cand##*/}
+        case "$c_name" in
+        loop* | sr* | nbd* | md* | dm-* | ram* | zram*) continue ;;
+        esac
+        [ "$(cat "$cand/size" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null || continue
+        c_sz=$(( $(cat "$cand/size" 2>/dev/null || echo 0) * 512 ))
+        c_wwn="" c_serial="" c_pt="" uprop=""
+        for f in "$cand/wwid" "$cand/device/wwid" "$cand/device/nguid" "$cand/device/eui"; do
+            [ -z "$c_wwn" ] && [ -r "$f" ] && c_wwn=$(head -n1 "$f" 2>/dev/null | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//' || true)
+        done
+        is_have_cmd udevadm && uprop=$(udevadm info --query=property --name="/dev/$c_name" 2>/dev/null || true)
+        if [ -z "$c_wwn" ] && [ -n "$uprop" ]; then
+            c_wwn=$(printf '%s\n' "$uprop" | awk -F= '/^ID_WWN_WITH_EXTENSION=/{print $2; exit}' | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
+            [ -z "$c_wwn" ] && c_wwn=$(printf '%s\n' "$uprop" | awk -F= '/^ID_WWN=/{print $2; exit}' | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
+        fi
+        if [ -z "$c_wwn" ] && is_have_cmd lsblk; then
+            c_wwn=$(lsblk -dno WWN "/dev/$c_name" 2>/dev/null | head -n1 | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//' || true)
+        fi
+        for f in "$cand/serial" "$cand/device/serial"; do
+            [ -z "$c_serial" ] && [ -r "$f" ] && c_serial=$(head -n1 "$f" 2>/dev/null | tr -d '| \r' || true)
+        done
+        if [ -z "$c_serial" ] && [ -r "$cand/device/vpd_pg80" ]; then
+            c_serial=$(dd if="$cand/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd '[:alnum:]_.-' || true)
+        fi
+        if [ -z "$c_serial" ] && [ -n "$uprop" ]; then
+            c_serial=$(printf '%s\n' "$uprop" | awk -F= '/^ID_SCSI_SERIAL=/{print $2; exit}' | tr -d '| \r')
+            [ -z "$c_serial" ] && c_serial=$(printf '%s\n' "$uprop" | awk -F= '/^ID_SERIAL_SHORT=/{print $2; exit}' | tr -d '| \r')
+        fi
+        if [ -z "$c_serial" ] && is_have_cmd lsblk; then
+            c_serial=$(lsblk -dno SERIAL "/dev/$c_name" 2>/dev/null | head -n1 | tr -d '| \r' || true)
+        fi
+        is_have_cmd blkid && c_pt=$(blkid -s PTUUID -o value "/dev/$c_name" 2>/dev/null | tr -d '| \r' | tr 'A-F' 'a-f' || true)
+        [ -z "$c_pt" ] && is_have_cmd fdisk && c_pt=$(fdisk -l "/dev/$c_name" 2>/dev/null | awk '/Disk identifier/{print $NF; exit}' | sed 's/^0x//' | tr -d '| \r' | tr 'A-F' 'a-f' || true)
+        [ -n "$c_wwn" ] && any_wwn=1
+        [ -n "$c_serial" ] && any_serial=1
+        [ -n "$c_pt" ] && any_pt=1
+        printf '%s|%s|%s|%s|%s\n' "$c_name" "$c_sz" "$c_wwn" "$c_serial" "$c_pt" >>"$cands_file"
+    done
+    while IFS='|' read -r orig sz wwn serial ptuuid || [ -n "$orig" ]; do
+        [ -n "$orig" ] || continue
+        wwn=$(printf '%s' "$wwn" | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
+        ptuuid=$(printf '%s' "$ptuuid" | tr 'A-F' 'a-f')
+        local sz_any_wwn=0 sz_any_ser=0 sz_any_pt=0 matched_tier=""
+        while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
+            [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
+            [ -n "$c_wwn" ] && sz_any_wwn=1
+            [ -n "$c_serial" ] && sz_any_ser=1
+            [ -n "$c_pt" ] && sz_any_pt=1
+        done <"$cands_file"
+        matches=0
+        match_name=""
+        if [ -n "$wwn" ]; then
+            while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
+                [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
+                if [ "$c_wwn" = "$wwn" ]; then matches=$((matches + 1)); match_name=$c_name; fi
+            done <"$cands_file"
+            [ "$matches" -gt 1 ] && { rm -f "$cands_file"; error_and_exit "Ambiguous RAID disk '$orig' by wwn ($matches matches)."; }
+            [ "$matches" -eq 1 ] && matched_tier=wwn
+        fi
+        if [ -z "$matched_tier" ] && [ -n "$serial" ]; then
+            matches=0; match_name=""
+            while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
+                [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
+                { [ -z "$wwn" ] || [ -z "$c_wwn" ]; } || continue
+                if [ "$c_serial" = "$serial" ]; then matches=$((matches + 1)); match_name=$c_name; fi
+            done <"$cands_file"
+            [ "$matches" -gt 1 ] && { rm -f "$cands_file"; error_and_exit "Ambiguous RAID disk '$orig' by serial ($matches matches)."; }
+            [ "$matches" -eq 1 ] && matched_tier=serial
+        fi
+        if [ -z "$matched_tier" ] && [ -n "$ptuuid" ]; then
+            matches=0; match_name=""
+            while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
+                [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
+                { [ -z "$wwn" ] || [ -z "$c_wwn" ]; } || continue
+                { [ -z "$serial" ] || [ -z "$c_serial" ]; } || continue
+                if [ "$c_pt" = "$ptuuid" ]; then matches=$((matches + 1)); match_name=$c_name; fi
+            done <"$cands_file"
+            [ "$matches" -gt 1 ] && { rm -f "$cands_file"; error_and_exit "Ambiguous RAID disk '$orig' by ptuuid ($matches matches)."; }
+            [ "$matches" -eq 1 ] && matched_tier=ptuuid
+        fi
+        if [ -z "$matched_tier" ] &&
+            { [ -z "$wwn" ] || [ "$sz_any_wwn" = 0 ]; } &&
+            { [ -z "$serial" ] || [ "$sz_any_ser" = 0 ]; } &&
+            { [ -z "$ptuuid" ] || [ "$sz_any_pt" = 0 ]; }; then
+            matches=0; match_name=""
+            while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
+                [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
+                if [ "$c_name" = "$orig" ]; then matches=$((matches + 1)); match_name=$c_name; fi
+            done <"$cands_file"
+            [ "$matches" -eq 1 ] && matched_tier=name
+        fi
+        if [ -z "$matched_tier" ] || [ "$matches" -ne 1 ]; then
+            rm -f "$cands_file"
+            error_and_exit "Failed to uniquely match RAID disk '$orig' by ${matched_tier:-identity} (wwn=$wwn serial=$serial ptuuid=$ptuuid size=$sz): $matches match(es)."
+        fi
+        case " $list " in
+        *" $match_name "*) rm -f "$cands_file"; error_and_exit "Duplicate disk matched from raid_disks.map: /dev/$match_name" ;;
+        esac
+        list="$list $match_name"
+    done <"$map_file"
+    rm -f "$cands_file"
+    printf '%s\n' "$list" | sed 's/^ //'
+}
+
 get_raid_disks() {
+    if [ -n "${raid_disk_list:-}" ]; then
+        printf '%s\n' "$raid_disk_list"
+        return 0
+    fi
     local min_disks=2 d name list="" count=0
     case "$raid" in
     0 | 1) min_disks=2 ;;
@@ -3551,7 +3778,10 @@ get_raid_disks() {
     *) error_and_exit "Invalid raid level: $raid" ;;
     esac
 
-    if [ -n "$raid_disks" ]; then
+    if [ -s /configs/raid_disks.map ]; then
+        list=$(resolve_raid_disks_from_map /configs/raid_disks.map)
+        count=$(printf '%s\n' "$list" | wc -w)
+    elif [ -n "$raid_disks" ]; then
         for d in $(printf '%s' "$raid_disks" | tr ',' ' '); do
             d=${d##*/}
             [ -e "/sys/block/$d" ] || error_and_exit "RAID disk not found: /dev/$d"
@@ -3566,6 +3796,7 @@ get_raid_disks() {
             case "$name" in
             loop* | sr* | nbd* | md* | dm-* | ram* | zram*) continue ;;
             esac
+            [ "$(cat "/sys/block/$name/removable" 2>/dev/null || echo 0)" = 0 ] || continue
             [ "$(cat "/sys/block/$name/ro" 2>/dev/null || echo 1)" = 0 ] || continue
             [ "$(cat "/sys/block/$name/size" 2>/dev/null || echo 0)" -gt 0 ] || continue
             list="$list $name"
@@ -3579,15 +3810,70 @@ get_raid_disks() {
     echo "$list" | sed 's/^ //'
 }
 
-wipe_raid_disks() {
-    local disks="$1" d p md
-    if command -v mdadm >/dev/null 2>&1; then
-        mdadm --stop --scan 2>/dev/null || true
-        for md in /dev/md[0-9]* /dev/md/*; do
-            [ -e "$md" ] || continue
-            mdadm --stop "$md" 2>/dev/null || true
+stop_target_md_arrays() {
+    local target_names="$1" check_md01=${2:-0} md_sys md_name s s_name parent has_target has_other to_stop="" md
+    is_have_cmd mdadm || return 0
+    for md_sys in /sys/block/md*; do
+        [ -d "$md_sys/slaves" ] || continue
+        md_name=${md_sys##*/}
+        has_target=0
+        has_other=0
+        for s in "$md_sys/slaves"/*; do
+            [ -e "$s" ] || continue
+            s_name=${s##*/}
+            if [ -e "/sys/class/block/$s_name/partition" ]; then
+                local _rp
+                _rp=$(readlink -f "/sys/class/block/$s_name" 2>/dev/null || true)
+                [ -n "$_rp" ] && parent=$(readlink -f "$_rp/.." 2>/dev/null || true)
+                parent=${parent##*/}
+            else
+                parent=$s_name
+            fi
+            case " $target_names " in
+            *" $parent "*) has_target=1 ;;
+            *) has_other=1 ;;
+            esac
         done
-    fi
+        if [ "$has_target" = 1 ] && [ "$has_other" = 1 ]; then
+            error_and_exit "Refusing to stop /dev/$md_name: mixes target and non-target disks."
+        fi
+        if [ "$check_md01" = 1 ] && [ "$has_target" = 0 ] && { [ "$md_name" = md0 ] || [ "$md_name" = md1 ]; }; then
+            error_and_exit "Refusing to wipe: /dev/$md_name is occupied by a non-target MD array."
+        fi
+        [ "$has_target" = 1 ] && to_stop="$to_stop /dev/$md_name"
+    done
+    for md in $to_stop; do
+        mdadm --stop "$md" 2>/dev/null || error_and_exit "Failed to stop MD array: $md"
+    done
+}
+
+wipe_raid_disks() {
+    local disks="$1" d p sectors _h _hn
+    # Pre-flight validation before stopping arrays or wiping disks
+    for d in $disks; do
+        [ -b "/dev/$d" ] || error_and_exit "RAID disk not found: /dev/$d"
+        [ "$(cat "/sys/block/$d/ro" 2>/dev/null || echo 1)" = 0 ] || error_and_exit "RAID disk is read-only: /dev/$d"
+        sectors=$(cat "/sys/block/$d/size" 2>/dev/null || echo 0)
+        [ "$sectors" -ge 4194304 ] 2>/dev/null || error_and_exit "RAID disk too small (< 2 GiB): /dev/$d"
+        if awk -v d="$d" '$1 ~ "^/dev/" d "($|[0-9]+$|p[0-9]+$)" {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+            error_and_exit "RAID disk or partition is currently mounted: /dev/$d"
+        fi
+        for _h in /sys/block/"$d"/holders/* /sys/block/"$d"/"$d"*/holders/*; do
+            [ -e "$_h" ] || continue
+            _hn=${_h##*/}
+            case "$_hn" in
+            md*) ;;
+            *) error_and_exit "RAID disk /dev/$d has active non-MD holder: $_hn" ;;
+            esac
+        done
+    done
+    stop_target_md_arrays "$disks" 1
+    for d in $disks; do
+        for _h in /sys/block/"$d"/holders/* /sys/block/"$d"/"$d"*/holders/*; do
+            [ -e "$_h" ] || continue
+            error_and_exit "RAID disk /dev/$d still held by ${_h##*/} after stopping MD arrays."
+        done
+    done
     for d in $disks; do
         for p in /sys/block/"$d"/"$d"*; do
             [ -d "$p" ] || continue
@@ -3596,12 +3882,10 @@ wipe_raid_disks() {
         done
         mdadm --zero-superblock --force "/dev/$d" 2>/dev/null || true
         command -v wipefs >/dev/null 2>&1 && wipefs -af "/dev/$d" 2>/dev/null || true
-        dd if=/dev/zero of="/dev/$d" bs=1M count=2 conv=fsync 2>/dev/null || true
-        local bytes total_mb
-        bytes=$(blockdev --getsize64 "/dev/$d" 2>/dev/null || echo 0)
-        total_mb=$((bytes / 1048576))
-        if [ "$total_mb" -gt 4 ]; then
-            dd if=/dev/zero of="/dev/$d" bs=1M seek=$((total_mb - 2)) count=2 conv=fsync 2>/dev/null || true
+        dd if=/dev/zero of="/dev/$d" bs=512 count=4096 conv=fsync 2>/dev/null || error_and_exit "Failed to zero start of /dev/$d"
+        sectors=$(cat "/sys/block/$d/size" 2>/dev/null || echo 0)
+        if [ "$sectors" -gt 8192 ] 2>/dev/null; then
+            dd if=/dev/zero of="/dev/$d" bs=512 seek=$((sectors - 4096)) count=4096 conv=fsync 2>/dev/null || error_and_exit "Failed to zero end of /dev/$d"
         fi
         is_have_cmd partprobe && partprobe "/dev/$d" 2>/dev/null || true
     done
@@ -3836,26 +4120,51 @@ sync_raid_efi_trans() {
         [ "$sec" = "$primary" ] && continue
         esp_dev=$(lsblk -rno NAME,PARTTYPE "/dev/$sec" 2>/dev/null |
             awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print "/dev/"$1; exit}')
-        [ -n "$esp_dev" ] || esp_dev=$(part_dev "$sec" 1)
-        [ -b "$esp_dev" ] || continue
+        if [ -z "$esp_dev" ] || [ ! -b "$esp_dev" ]; then
+            echo "warn: no verified ESP partition found on /dev/$sec; skipping"
+            continue
+        fi
         if grep -Fq "$esp_dev " /proc/mounts 2>/dev/null; then
             echo "warn: skipping mounted $esp_dev"
             continue
         fi
-        local esp_uuid
+        local esp_uuid esp_type sync_ok=0 loader_rel=""
         esp_uuid=$(blkid -s UUID -o value "$esp_dev" 2>/dev/null || blkid "$esp_dev" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p' | head -n1 || true)
         if [ -n "$esp_uuid" ] && [ -r "$os_dir/etc/fstab" ] && grep -Fq "$esp_uuid" "$os_dir/etc/fstab"; then
             echo "warn: skipping $esp_dev (UUID $esp_uuid in fstab)"
             continue
         fi
+        esp_type=$(blkid -s TYPE -o value "$esp_dev" 2>/dev/null || true)
+        case "$esp_type" in
+        linux_raid_member | LVM2_member | ext2 | ext3 | ext4 | xfs | btrfs | swap)
+            echo "warn: refusing to format $esp_dev (TYPE=$esp_type)"
+            continue
+            ;;
+        esac
         umount "$esp_dev" 2>/dev/null || true
         mkfs.fat -F 32 "$esp_dev" >/dev/null || { echo "warn: mkfs.fat failed on $esp_dev"; continue; }
-        if mount "$esp_dev" "$mnt_tmp"; then
-            cp -a "$efi_src/." "$mnt_tmp/"
-            sync
-            umount "$mnt_tmp" 2>/dev/null || true
+        if mount -t vfat "$esp_dev" "$mnt_tmp" 2>/dev/null || mount "$esp_dev" "$mnt_tmp"; then
+            rm -rf "$mnt_tmp/EFI" 2>/dev/null || true
+            if cp -r "$efi_src/." "$mnt_tmp/"; then
+                loader_rel=$(echo "$loader" | sed 's|^\\||' | tr '\\' '/')
+                if [ -n "$loader_rel" ] && [ -f "$mnt_tmp/$loader_rel" ]; then
+                    sync_ok=1
+                elif [ -z "$loader_rel" ] && [ -d "$mnt_tmp/EFI" ]; then
+                    sync_ok=1
+                else
+                    echo "warn: loader $loader_rel missing after copy on $esp_dev"
+                fi
+            else
+                echo "warn: copy failed on $esp_dev"
+            fi
+            sync || sync_ok=0
+            umount "$mnt_tmp" 2>/dev/null || { echo "warn: umount failed on $esp_dev"; sync_ok=0; }
         else
             echo "warn: mount failed on $esp_dev"
+        fi
+        if [ "$sync_ok" != 1 ]; then
+            echo "warn: secondary EFI sync incomplete on /dev/$sec ($esp_dev); skipping efibootmgr"
+            continue
         fi
         if [ -n "$loader" ]; then
             part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
@@ -3879,6 +4188,133 @@ sync_raid_efi_trans() {
             efibootmgr -o "$new_order" >/dev/null 2>&1 || true
         fi
     fi
+    install_raid_esp_sync_hook "$os_dir" "$efi_rel" "$disks"
+}
+
+install_raid_esp_sync_hook() {
+    local os_dir=$1 efi_rel=$2
+    local efi_mount="/${efi_rel#/}"
+    mkdir -p "$os_dir/usr/local/sbin"
+    cat >"$os_dir/usr/local/sbin/reinstall-sync-esp" <<EOF
+#!/bin/sh
+# Incremental ESP sync to secondary RAID member disks (NEVER formats partitions).
+set -u
+EFI_DIR="$efi_mount"
+[ -d /sys/firmware/efi ] || exit 0
+mounted_esp=\$(awk -v mp="\$EFI_DIR" '\$2==mp && \$1 ~ /^\\/dev\\// {print \$1; exit}' /proc/mounts 2>/dev/null || true)
+[ -n "\$mounted_esp" ] || exit 0
+primary_disk=""
+if command -v lsblk >/dev/null 2>&1; then
+    primary_disk=\$(lsblk -rno PKNAME "\$mounted_esp" 2>/dev/null | head -n1 || true)
+fi
+if [ -z "\$primary_disk" ]; then
+    base=\${mounted_esp##*/}
+    case "\$base" in
+        nvme*p[0-9]*|mmcblk*p[0-9]*|vd*p[0-9]*|loop*p[0-9]*) primary_disk=\${base%p[0-9]*} ;;
+        *) primary_disk=\$(printf '%s' "\$base" | sed 's/[0-9]*$//') ;;
+    esac
+fi
+disks=""
+for md_dev in \$(awk '(\$2=="/" || \$2=="/boot") && \$1 ~ /^\\/dev\\/md[0-9a-zA-Z_-]*\$/ {print \$1}' /proc/mounts 2>/dev/null); do
+    md_name=\${md_dev##*/}
+    [ -d "/sys/block/\$md_name/slaves" ] || continue
+    for s in /sys/block/"\$md_name"/slaves/*; do
+        [ -e "\$s" ] || continue
+        sn=\${s##*/}
+        if [ -e "/sys/class/block/\$sn/partition" ]; then
+            rp=\$(readlink -f "/sys/class/block/\$sn" 2>/dev/null || true)
+            pk=\$(readlink -f "\$rp/.." 2>/dev/null || true); pk=\${pk##*/}
+        else
+            pk=\$sn
+        fi
+        [ -n "\$pk" ] && case " \$disks " in *" \$pk "*) ;; *) disks="\$disks \$pk" ;; esac
+    done
+done
+[ -n "\$disks" ] || exit 0
+mnt_tmp=/run/reinstall-sync-esp-mnt
+mkdir -p "\$mnt_tmp"
+for sec in \$disks; do
+    sec=\${sec##*/}
+    [ "\$sec" = "\$primary_disk" ] && continue
+    esp_dev=\$(lsblk -rno NAME,PARTTYPE "/dev/\$sec" 2>/dev/null | awk 'tolower(\$2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print "/dev/"\$1; exit}')
+    [ -n "\$esp_dev" ] && [ -b "\$esp_dev" ] || continue
+    [ "\$esp_dev" = "\$mounted_esp" ] && continue
+    grep -Fq "\$esp_dev " /proc/mounts 2>/dev/null && continue
+    esp_uuid=\$(blkid -s UUID -o value "\$esp_dev" 2>/dev/null || true)
+    [ -n "\$esp_uuid" ] && [ -r /etc/fstab ] && grep -Fq "\$esp_uuid" /etc/fstab && continue
+    esp_type=\$(blkid -s TYPE -o value "\$esp_dev" 2>/dev/null || true)
+    case "\$esp_type" in linux_raid_member|LVM2_member|ext2|ext3|ext4|xfs|btrfs|swap) continue ;; esac
+    if mount -t vfat "\$esp_dev" "\$mnt_tmp" 2>/dev/null; then
+        stage="\$mnt_tmp/.reinstall-esp-new"
+        bak="\$mnt_tmp/.reinstall-esp-old"
+        rm -rf "\$stage" "\$bak" 2>/dev/null || true
+        if mkdir -p "\$stage" && cp -r "\$EFI_DIR/." "\$stage/" 2>/dev/null && [ -d "\$stage/EFI" ]; then
+            mkdir -p "\$bak"
+            [ -d "\$mnt_tmp/EFI" ] && mv "\$mnt_tmp/EFI" "\$bak/EFI" 2>/dev/null || true
+            if [ -d "\$stage/loader" ] && [ -d "\$mnt_tmp/loader" ]; then
+                mv "\$mnt_tmp/loader" "\$bak/loader" 2>/dev/null || true
+            fi
+            if mv "\$stage/EFI" "\$mnt_tmp/EFI" 2>/dev/null; then
+                if [ -d "\$stage/loader" ] && ! mv "\$stage/loader" "\$mnt_tmp/loader" 2>/dev/null; then
+                    [ -d "\$bak/loader" ] && mv "\$bak/loader" "\$mnt_tmp/loader" 2>/dev/null || true
+                fi
+                for item in "\$stage"/*; do
+                    [ -e "\$item" ] || continue
+                    iname=\${item##*/}
+                    rm -rf "\$mnt_tmp/\$iname" 2>/dev/null || true
+                    mv "\$item" "\$mnt_tmp/\$iname" 2>/dev/null || true
+                done
+                rm -rf "\$bak" "\$stage" 2>/dev/null || true
+            else
+                [ -d "\$bak/EFI" ] && mv "\$bak/EFI" "\$mnt_tmp/EFI" 2>/dev/null || true
+                [ -d "\$bak/loader" ] && mv "\$bak/loader" "\$mnt_tmp/loader" 2>/dev/null || true
+                rm -rf "\$bak" "\$stage" 2>/dev/null || true
+            fi
+        else
+            rm -rf "\$stage" 2>/dev/null || true
+        fi
+        sync
+        umount "\$mnt_tmp" 2>/dev/null || true
+    fi
+done
+rmdir "\$mnt_tmp" 2>/dev/null || true
+exit 0
+EOF
+    chmod 755 "$os_dir/usr/local/sbin/reinstall-sync-esp"
+    if [ -d "$os_dir/etc/apt/apt.conf.d" ] || [ -d "$os_dir/etc/kernel/postinst.d" ]; then
+        mkdir -p "$os_dir/etc/kernel/postinst.d" "$os_dir/etc/apt/apt.conf.d"
+        cat >"$os_dir/etc/kernel/postinst.d/zz-reinstall-sync-esp" <<'EOF'
+#!/bin/sh
+[ -x /usr/local/sbin/reinstall-sync-esp ] && /usr/local/sbin/reinstall-sync-esp || true
+EOF
+        chmod 755 "$os_dir/etc/kernel/postinst.d/zz-reinstall-sync-esp"
+        printf '%s\n' 'DPkg::Post-Invoke { "if [ -x /usr/local/sbin/reinstall-sync-esp ]; then /usr/local/sbin/reinstall-sync-esp || true; fi"; };' \
+            >"$os_dir/etc/apt/apt.conf.d/99reinstall-sync-esp"
+    elif [ -d "$os_dir/etc/pacman.d" ]; then
+        mkdir -p "$os_dir/etc/pacman.d/hooks"
+        cat >"$os_dir/etc/pacman.d/hooks/99-reinstall-sync-esp.hook" <<'EOF'
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = grub
+Target = systemd
+Target = linux*
+Target = efibootmgr
+
+[Action]
+Description = Syncing ESP to secondary RAID member disks...
+When = PostTransaction
+Exec = /bin/sh -c "/usr/local/sbin/reinstall-sync-esp || true"
+EOF
+    elif [ -f "$os_dir/etc/alpine-release" ]; then
+        mkdir -p "$os_dir/etc/periodic/daily"
+        cat >"$os_dir/etc/periodic/daily/reinstall-sync-esp" <<'EOF'
+#!/bin/sh
+[ -x /usr/local/sbin/reinstall-sync-esp ] && /usr/local/sbin/reinstall-sync-esp || true
+EOF
+        chmod 755 "$os_dir/etc/periodic/daily/reinstall-sync-esp"
+    fi
 }
 
 create_part() {
@@ -3896,11 +4332,7 @@ create_part() {
     if ! is_use_raid; then
         if grep -qs 'active' /proc/mdstat || ls /dev/md[0-9]* >/dev/null 2>&1; then
             apk add mdadm
-            mdadm --stop --scan 2>/dev/null || true
-            for md in /dev/md[0-9]* /dev/md/*; do
-                [ -e "$md" ] || continue
-                mdadm --stop "$md" 2>/dev/null || true
-            done
+            stop_target_md_arrays "$xda"
         fi
         apk add wipefs
         wipefs -a -f /dev/$xda
@@ -6417,9 +6849,9 @@ install_fnos() {
     # frpc
     add_frpc_systemd_service_if_need $os_dir
 
-    # bbr / fail2ban / user cmd
+    # timezone / bbr / user cmd
+    apply_timezone "$os_dir"
     apply_bbr "$os_dir"
-    apply_fail2ban "$os_dir"
     apply_user_cmd "$os_dir"
 }
 
@@ -6985,7 +7417,7 @@ EOF
             sed -i '/[[:space:]]\/boot\/efi[[:space:]]/d' $os_dir/etc/fstab
             local efi_uuid
             efi_uuid=$(lsblk -rno UUID "${target_efi_dev:-$dev_efi}")
-            echo "UUID=$efi_uuid /boot/efi vfat umask=0077 0 1" >>$os_dir/etc/fstab
+            echo "UUID=$efi_uuid /boot/efi vfat umask=0077,nofail,x-systemd.device-timeout=10s 0 1" >>$os_dir/etc/fstab
             chroot $os_dir grub-install --efi-directory=/boot/efi --bootloader-id=ubuntu --recheck
             chroot $os_dir grub-install --efi-directory=/boot/efi --removable
             sync_raid_efi_trans "$os_dir" boot/efi ubuntu

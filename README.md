@@ -40,7 +40,7 @@ certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstal
 | `--bbr` | 开关 | 全部 Linux | 开启 BBR + `fq` + `tcp_mtu_probing = 1` + `tcp_slow_start_after_idle = 0` |
 | `--swap` | 正整数（MB） | 全部 Linux | 创建持久化 `/swapfile` 并写入 `/etc/fstab`（兼容 `btrfs` 与 RAID） |
 | `--fail2ban` | 开关 | 全部 Linux | 默认不安装；传参后安装并启用 `fail2ban`（自动适配 `--ssh-port` 与 `allowipv6 = auto`） |
-| `--cmd` | `"命令或脚本"` | 全部 Linux | 首次开机联网后自动执行一次并自清理 |
+| `--cmd` | `"命令或脚本"` | 全部 Linux | 首次开机联网后自动执行一次（优先 `bash`，无 `bash` 时回退 POSIX `sh`），日志写入 `/var/log/reinstall-user-cmd.log`，仅退出码为 `0` 时自清理 |
 
 > **注意**：
 >
@@ -158,16 +158,8 @@ shutdown /r /t 0
 
 ## 下载（当前系统是 <img width="20" height="20" src="https://www.kernel.org/theme/images/logos/favicon.png" /> Linux）
 
-国外服务器：
-
 ```bash
-curl -O https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh || wget -O ${_##*/} $_
-```
-
-国内服务器：
-
-```bash
-curl -O https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh || wget -O ${_##*/} $_
+curl -O https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.sh || wget -O ${_##*/} $_
 ```
 
 ## 下载（当前系统是 <img width="20" height="20" src="https://blogs.windows.com/wp-content/uploads/prod/2022/09/cropped-Windows11IconTransparent512-32x32.png" /> Windows）
@@ -183,7 +175,7 @@ curl -O https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh || wget
 
 用 IE 下载 (先在 IE 高级设置里启用 TLS 1.2)，或者通过远程桌面，将这两个文件保存到同一个目录
 
-- <https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.bat>
+- <https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.bat>
 
 - <https://www.cygwin.com/setup-x86.exe>
 
@@ -191,16 +183,8 @@ curl -O https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh || wget
 
 </details>
 
-国外服务器：
-
 ```batch
-certutil -urlcache -f -split https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.bat
-```
-
-国内服务器：
-
-```batch
-certutil -urlcache -f -split https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.bat
+certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.bat
 ```
 
 ## 使用
@@ -812,13 +796,13 @@ bash reinstall.sh reset
 
 如果脚本出现问题，可以试下旧版本是否正常
 
-从 <https://github.com/bin456789/reinstall/commits/main> 右侧找到旧版本的 `commit_id`
+从 <https://github.com/Tony-Yes/reinstall/commits/main> 右侧找到旧版本的 `commit_id`
 
 将下面脚本的 `xxxxxxxx` 替换成旧版本的 `commit_id` 并运行脚本
 
 ```bash
 commit_id=xxxxxxxx
-curl -O https://raw.githubusercontent.com/bin456789/reinstall/$commit_id/reinstall.sh || wget -O ${_##*/} $_
+curl -O https://raw.githubusercontent.com/Tony-Yes/reinstall/$commit_id/reinstall.sh || wget -O ${_##*/} $_
 sed -i "/^confhome.*main$/s/main/$commit_id/" reinstall.sh
 bash reinstall.sh ...
 ```

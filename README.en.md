@@ -10,6 +10,48 @@
 
 One-Click OS reinstallation script for VPS [中文](README.md)
 
+## Custom Modifications
+
+This fork extends upstream with software RAID, root filesystem selection, automatic hostname/timezone inheritance, and common post-install options while keeping default behavior backward-compatible.
+
+### Download
+
+#### Linux
+
+```bash
+curl -O https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.sh
+```
+
+#### Windows (Administrator CMD)
+
+```bat
+certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.bat
+```
+
+### Added / Enhanced Options
+
+| Option | Values | Supported OS | Description |
+| :--- | :--- | :--- | :--- |
+| `--fs` | `ext4` \| `xfs` \| `btrfs` | Debian<br>Ubuntu<br>Alpine<br>Arch<br>NixOS | Root filesystem (default `ext4`); single-disk `xfs`/`btrfs` creates a separate 512 MB `ext4` `/boot` |
+| `--raid` | `0` \| `1` \| `5` \| `6` \| `10` | Same as above | Software RAID (`0`/`1` ≥ 2 disks, `5` ≥ 3, `6`/`10` ≥ 4); `md0` is RAID 1 (1 GB `ext4` `/boot`), `md1` is RAID-N `/`; UEFI syncs ESP to member disks and registers NVRAM entries plus post-install incremental sync hooks |
+| `--raid-disks` | `sda,sdb,...` | Same as above | Optional comma-separated member disks; when omitted, defaults to ALL eligible writable physical disks (main disk first) |
+| `--hostname` | Hostname | All Linux | Inherits the current OS hostname when omitted (excluding placeholders like `localhost`); NixOS splits FQDNs into `hostName` and `domain` |
+| `--timezone` | IANA timezone | All Linux | Inherits current OS timezone when valid, otherwise falls back to IP lookup and then `Asia/Tokyo` |
+| `--bbr` | Flag | All Linux | Enables BBR + `fq` + `tcp_mtu_probing = 1` + `tcp_slow_start_after_idle = 0` |
+| `--swap` | Positive int (MB) | All Linux | Creates persistent `/swapfile` and adds `/etc/fstab` entry (with free-space & `btrfs` NOCOW checks) |
+| `--fail2ban` | Flag | All Linux | Opt-in; installs and enables `fail2ban` (adapts `--ssh-port` and `allowipv6 = auto`) |
+| `--cmd` | `"command/script"` | All Linux | Runs once after first boot online (prefers `bash`, falls back to POSIX `sh`); logs to `/var/log/reinstall-user-cmd.log` and cleans up only on exit code `0` |
+
+> **Notes**:
+>
+> - Debian `--raid` / `--fs xfs|btrfs` cannot use `--ci` (uses netboot installer)
+> - Ubuntu / RHEL-like `--installer` mode does not support the added parameters
+> - `--fs btrfs` requires Debian 11+ (use `ext4` or `xfs` on Debian 9/10)
+> - Ubuntu 18.04 does not support `--swap` on `btrfs` (kernel < 5.0)
+> - CentOS 7 does not support `--bbr` (kernel 3.10 < 4.9)
+> - fnOS and FygoOS do not support `--swap` or `--fail2ban`
+> - Gentoo does not support `--fail2ban`
+
 ## Introduction
 
 - One-click reinstallation to Linux: Supports 20 common distributions.
@@ -88,16 +130,8 @@ The system requirements for the target system are as follows:
 
 ## Download (Current system is <img width="20" height="20" src="https://www.kernel.org/theme/images/logos/favicon.png" /> Linux)
 
-For server outside China:
-
 ```bash
-curl -O https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.sh || wget -O ${_##*/} $_
-```
-
-For server inside China:
-
-```bash
-curl -O https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.sh || wget -O ${_##*/} $_
+curl -O https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.sh || wget -O ${_##*/} $_
 ```
 
 ## Download (Current system is <img width="20" height="20" src="https://blogs.windows.com/wp-content/uploads/prod/2022/09/cropped-Windows11IconTransparent512-32x32.png" /> Windows)
@@ -113,7 +147,7 @@ Due to lack of support for TLS 1.2, SHA-256, or outdated root certificates, Wind
 
 Use Internet Explorer (enable TLS 1.2 in IE's advanced settings first) to download, or use Remote Desktop to save the following two files into the same directory:
 
-- <https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.bat>
+- <https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.bat>
 
 - <https://www.cygwin.com/setup-x86.exe>
 
@@ -121,16 +155,8 @@ To use, run the downloaded `reinstall.bat`.
 
 </details>
 
-For server outside China:
-
 ```batch
-certutil -urlcache -f -split https://raw.githubusercontent.com/bin456789/reinstall/main/reinstall.bat
-```
-
-For server inside China:
-
-```batch
-certutil -urlcache -f -split https://cnb.cool/bin456789/reinstall/-/git/raw/main/reinstall.bat
+certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstall/main/reinstall.bat
 ```
 
 ## Usage
@@ -742,13 +768,13 @@ According to the Law of Bug Conservation, fixing old bugs often introduces new o
 
 If a bug occurs, try using an older version to see if it works.
 
-Go to <https://github.com/bin456789/reinstall/commits/main> and find the old version’s `commit_id` on the right side.
+Go to <https://github.com/Tony-Yes/reinstall/commits/main> and find the old version’s `commit_id` on the right side.
 
 Replace `xxxxxxxx` in the script below with the `commit_id` of an older version and run the script.
 
 ```bash
 commit_id=xxxxxxxx
-curl -O https://raw.githubusercontent.com/bin456789/reinstall/$commit_id/reinstall.sh || wget -O ${_##*/} $_
+curl -O https://raw.githubusercontent.com/Tony-Yes/reinstall/$commit_id/reinstall.sh || wget -O ${_##*/} $_
 sed -i "/^confhome.*main$/s/main/$commit_id/" reinstall.sh
 bash reinstall.sh ...
 ```

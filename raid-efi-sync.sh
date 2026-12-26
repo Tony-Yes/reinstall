@@ -23,11 +23,35 @@ if [ -z "$mounted_esp" ]; then
     echo "raid-efi-sync.sh: cannot determine primary ESP for $efi_src; skipping" >&2
     exit 0
 fi
-if [ -n "$mounted_esp" ]; then
-    if command -v lsblk >/dev/null 2>&1; then
-        pk=$(lsblk -rno PKNAME "$mounted_esp" 2>/dev/null | head -n1 || true)
-        [ -n "$pk" ] && primary_disk=${pk##*/}
+run_target_cmd() {
+    _rtc_cmd=$1
+    shift
+    if command -v "$_rtc_cmd" >/dev/null 2>&1; then
+        "$_rtc_cmd" "$@"
+    elif [ "$target_root" = "/target" ] && command -v in-target >/dev/null 2>&1; then
+        in-target --pass-stdout "$_rtc_cmd" "$@"
+    elif [ "$target_root" != "/" ] && [ -d "$target_root/usr" ]; then
+        chroot "$target_root" "$_rtc_cmd" "$@"
+    else
+        return 1
     fi
+}
+
+run_blkid() {
+    if [ "$target_root" = "/target" ] && command -v in-target >/dev/null 2>&1; then
+        in-target --pass-stdout blkid "$@"
+    elif [ "$target_root" != "/" ] && [ -d "$target_root/usr" ]; then
+        chroot "$target_root" blkid "$@"
+    elif command -v blkid >/dev/null 2>&1; then
+        blkid "$@"
+    else
+        return 1
+    fi
+}
+
+if [ -n "$mounted_esp" ]; then
+    pk=$(run_target_cmd lsblk -rno PKNAME "$mounted_esp" 2>/dev/null | head -n1 || true)
+    [ -n "$pk" ] && primary_disk=${pk##*/}
     if [ "$primary_disk" = "${1##*/}" ]; then
         base=${mounted_esp##*/}
         case "$base" in
@@ -39,20 +63,30 @@ if [ -n "$mounted_esp" ]; then
 fi
 
 find_esp_part() {
-    d=$1
-    if command -v lsblk >/dev/null 2>&1; then
-        p=$(lsblk -rno NAME,PARTTYPE "/dev/$d" 2>/dev/null |
-            awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')
-        if [ -n "$p" ] && [ -b "/dev/$p" ]; then
-            echo "/dev/$p"
+    _fep_d=$1
+    _fep_p=""
+    _fep_p=$(run_target_cmd lsblk -rno NAME,PARTTYPE "/dev/$_fep_d" 2>/dev/null |
+        awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')
+    if [ -n "$_fep_p" ] && [ -b "/dev/$_fep_p" ]; then
+        echo "/dev/$_fep_p"
+        return 0
+    fi
+    _fep_p=$(run_target_cmd sfdisk -d "/dev/$_fep_d" 2>/dev/null |
+        awk -F'[: ,=]+' 'tolower($0) ~ /type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b/ {print $1; exit}')
+    if [ -n "$_fep_p" ] && [ -b "$_fep_p" ]; then
+        echo "$_fep_p"
+        return 0
+    fi
+    for _fep_cand in /sys/block/"$_fep_d"/"$_fep_d"*; do
+        [ -d "$_fep_cand" ] || continue
+        _fep_dev="/dev/${_fep_cand##*/}"
+        [ -b "$_fep_dev" ] || continue
+        _fep_ptype=$(run_blkid -s PART_ENTRY_TYPE -o value "$_fep_dev" 2>/dev/null | tr 'A-F' 'a-f' || true)
+        if [ "$_fep_ptype" = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]; then
+            echo "$_fep_dev"
             return 0
         fi
-    fi
-    case "$d" in
-        *[0-9]) p="/dev/${d}p1" ;;
-        *) p="/dev/${d}1" ;;
-    esac
-    [ -b "$p" ] && { echo "$p"; return 0; }
+    done
     return 1
 }
 
@@ -60,7 +94,7 @@ run_efibootmgr() {
     if command -v efibootmgr >/dev/null 2>&1; then
         efibootmgr "$@"
     elif [ "$target_root" = "/target" ] && command -v in-target >/dev/null 2>&1; then
-        in-target efibootmgr "$@"
+        in-target --pass-stdout efibootmgr "$@"
     elif [ "$target_root" != "/" ] && [ -d "$target_root/usr" ]; then
         chroot "$target_root" efibootmgr "$@"
     else
@@ -132,10 +166,13 @@ fi
 
 mnt_tmp=/tmp/raid-efi-sync-mnt
 mkdir -p "$mnt_tmp"
+sec_total=0
+sec_ok=0
 
 for sec in $all_disks; do
     sec_disk=${sec##*/}
     [ "$sec_disk" = "$primary_disk" ] && continue
+    sec_total=$((sec_total + 1))
     esp_dev=$(find_esp_part "$sec_disk" || true)
     [ -n "$esp_dev" ] || { echo "raid-efi-sync.sh: no ESP on /dev/$sec_disk" >&2; continue; }
     [ "$esp_dev" = "$mounted_esp" ] && continue
@@ -143,19 +180,43 @@ for sec in $all_disks; do
         echo "raid-efi-sync.sh: skipping mounted $esp_dev" >&2
         continue
     fi
-    esp_uuid=$(blkid -s UUID -o value "$esp_dev" 2>/dev/null || blkid "$esp_dev" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p' | head -n1 || true)
+    esp_uuid=$(run_blkid -s UUID -o value "$esp_dev" 2>/dev/null || run_blkid "$esp_dev" 2>/dev/null | sed -n 's/.*UUID="\([^"]*\)".*/\1/p' | head -n1 || true)
     if [ -n "$esp_uuid" ] && [ -r "${target_root%/}/etc/fstab" ] && grep -Fq "$esp_uuid" "${target_root%/}/etc/fstab"; then
         echo "raid-efi-sync.sh: skipping $esp_dev (UUID $esp_uuid in fstab)" >&2
         continue
     fi
+    esp_type=$(run_blkid -s TYPE -o value "$esp_dev" 2>/dev/null || true)
+    case "$esp_type" in
+        linux_raid_member|LVM2_member|ext2|ext3|ext4|xfs|btrfs|swap)
+            echo "raid-efi-sync.sh: refusing to format $esp_dev (TYPE=$esp_type)" >&2
+            continue
+            ;;
+    esac
     umount "$esp_dev" 2>/dev/null || true
     mkfs_vfat "$esp_dev" >/dev/null || { echo "raid-efi-sync.sh: mkfs.vfat failed on $esp_dev" >&2; continue; }
+    sync_ok=0
     if mount -t vfat "$esp_dev" "$mnt_tmp" 2>/dev/null || mount "$esp_dev" "$mnt_tmp"; then
-        cp -a "$efi_src/." "$mnt_tmp/"
-        sync
-        umount "$mnt_tmp" 2>/dev/null || true
+        rm -rf "$mnt_tmp/EFI" 2>/dev/null || true
+        if cp -r "$efi_src/." "$mnt_tmp/"; then
+            loader_rel=$(echo "$loader" | sed 's|^\\||' | tr '\\' '/')
+            if [ -n "$loader_rel" ] && [ -f "$mnt_tmp/$loader_rel" ]; then
+                sync_ok=1
+            elif [ -z "$loader_rel" ] && [ -d "$mnt_tmp/EFI" ]; then
+                sync_ok=1
+            else
+                echo "raid-efi-sync.sh: loader $loader_rel missing after copy on $esp_dev" >&2
+            fi
+        else
+            echo "raid-efi-sync.sh: copy failed on $esp_dev" >&2
+        fi
+        sync || sync_ok=0
+        umount "$mnt_tmp" 2>/dev/null || { echo "raid-efi-sync.sh: umount failed on $esp_dev" >&2; sync_ok=0; }
     else
         echo "raid-efi-sync.sh: mount failed on $esp_dev" >&2
+    fi
+    if [ "$sync_ok" != 1 ]; then
+        echo "raid-efi-sync.sh: [WARN] secondary EFI sync incomplete on /dev/$sec_disk ($esp_dev); skipping efibootmgr" >&2
+        continue
     fi
     if [ -n "$loader" ] && run_efibootmgr >/dev/null 2>&1; then
         sec_label="${label_prefix}-${sec_disk}"
@@ -167,7 +228,13 @@ for sec in $all_disks; do
             }'); do
             run_efibootmgr -b "$old_num" -B >/dev/null 2>&1 || true
         done
-        run_efibootmgr -c -d "/dev/$sec_disk" -p "$part_num" -L "$sec_label" -l "$loader" || echo "raid-efi-sync.sh: efibootmgr -c failed on /dev/$sec_disk" >&2
+        if run_efibootmgr -c -d "/dev/$sec_disk" -p "$part_num" -L "$sec_label" -l "$loader"; then
+            sec_ok=$((sec_ok + 1))
+        else
+            echo "raid-efi-sync.sh: efibootmgr -c failed on /dev/$sec_disk" >&2
+        fi
+    else
+        sec_ok=$((sec_ok + 1))
     fi
 done
 
@@ -180,6 +247,11 @@ if [ -n "$primary_bootnum" ] && run_efibootmgr >/dev/null 2>&1; then
         [ -n "$rest" ] && new_order="${primary_bootnum},${rest}" || new_order="$primary_bootnum"
         run_efibootmgr -o "$new_order" >/dev/null 2>&1 || true
     fi
+fi
+
+if [ "$sec_total" -gt 0 ] && [ "$sec_ok" -eq 0 ]; then
+    echo "raid-efi-sync.sh: [ERROR] All $sec_total secondary EFI sync(s) failed; UEFI redundancy is NOT active!" >&2
+    exit 1
 fi
 
 exit 0

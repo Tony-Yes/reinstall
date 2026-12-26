@@ -396,6 +396,23 @@ is_hostname_valid() {
         [ "${#1}" -le 64 ]
 }
 
+is_timezone_valid() {
+    local tz=$1
+    grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz" || return 1
+    if is_in_windows; then
+        return 0
+    fi
+    if [ -d /usr/share/zoneinfo ] && { [ -f /usr/share/zoneinfo/zone1970.tab ] || [ -f /usr/share/zoneinfo/zone.tab ]; }; then
+        [ -f "/usr/share/zoneinfo/$tz" ] && return 0
+        return 1
+    fi
+    if command -v timedatectl >/dev/null 2>&1; then
+        timedatectl list-timezones 2>/dev/null | grep -Fqx "$tz" && return 0
+        return 1
+    fi
+    return 0
+}
+
 is_dns_valid() {
     # IPv4
     if [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
@@ -3185,6 +3202,87 @@ save_password() {
     fi
 }
 
+is_eligible_raid_disk() {
+    local name=${1##*/}
+    local d="/sys/block/$name"
+    [ -d "$d" ] || return 1
+    case "$name" in
+    loop* | sr* | nbd* | md* | dm-* | ram* | zram*) return 1 ;;
+    esac
+    [ "$(cat "$d/removable" 2>/dev/null || echo 0)" = 0 ] || return 1
+    [ "$(cat "$d/ro" 2>/dev/null || echo 1)" = 0 ] || return 1
+    [ "$(cat "$d/size" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null || return 1
+    return 0
+}
+
+normalize_wwn() {
+    printf '%s' "$1" | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//'
+}
+
+get_raid_disk_identity() {
+    local name=${1##*/}
+    local sectors size_bytes wwn="" serial="" ptuuid="" f uprop=""
+    sectors=$(cat "/sys/block/$name/size" 2>/dev/null || echo 0)
+    size_bytes=$((sectors * 512))
+    for f in "/sys/block/$name/wwid" "/sys/block/$name/device/wwid" "/sys/block/$name/device/nguid" "/sys/block/$name/device/eui"; do
+        [ -z "$wwn" ] && [ -r "$f" ] && wwn=$(normalize_wwn "$(head -n1 "$f" 2>/dev/null || true)")
+    done
+    if command -v udevadm >/dev/null 2>&1; then
+        uprop=$(udevadm info --query=property --name="/dev/$name" 2>/dev/null || true)
+    fi
+    if [ -z "$wwn" ] && [ -n "$uprop" ]; then
+        wwn=$(normalize_wwn "$(printf '%s\n' "$uprop" | awk -F= '/^ID_WWN_WITH_EXTENSION=/{print $2; exit}')")
+        [ -z "$wwn" ] && wwn=$(normalize_wwn "$(printf '%s\n' "$uprop" | awk -F= '/^ID_WWN=/{print $2; exit}')")
+    fi
+    if [ -z "$wwn" ] && command -v lsblk >/dev/null 2>&1; then
+        wwn=$(normalize_wwn "$(lsblk -dno WWN "/dev/$name" 2>/dev/null | head -n1 || true)")
+    fi
+    for f in "/sys/block/$name/serial" "/sys/block/$name/device/serial"; do
+        [ -z "$serial" ] && [ -r "$f" ] && serial=$(head -n1 "$f" 2>/dev/null | tr -d '| \r' || true)
+    done
+    if [ -z "$serial" ] && [ -r "/sys/block/$name/device/vpd_pg80" ]; then
+        serial=$(dd if="/sys/block/$name/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd '[:alnum:]_.-' || true)
+    fi
+    if [ -z "$serial" ] && [ -n "$uprop" ]; then
+        serial=$(printf '%s\n' "$uprop" | awk -F= '/^ID_SCSI_SERIAL=/{print $2; exit}' | tr -d '| \r')
+        [ -z "$serial" ] && serial=$(printf '%s\n' "$uprop" | awk -F= '/^ID_SERIAL_SHORT=/{print $2; exit}' | tr -d '| \r')
+    fi
+    if [ -z "$serial" ] && command -v lsblk >/dev/null 2>&1; then
+        serial=$(lsblk -dno SERIAL "/dev/$name" 2>/dev/null | head -n1 | tr -d '| \r' || true)
+    fi
+    if command -v blkid >/dev/null 2>&1; then
+        ptuuid=$(blkid -s PTUUID -o value "/dev/$name" 2>/dev/null | tr -d '| \r' | tr 'A-F' 'a-f' || true)
+    fi
+    if [ -z "$ptuuid" ] && command -v fdisk >/dev/null 2>&1; then
+        ptuuid=$(fdisk -l "/dev/$name" 2>/dev/null | awk '/Disk identifier/{print $NF; exit}' | sed 's/^0x//' | tr -d '| \r' | tr 'A-F' 'a-f' || true)
+    fi
+    printf '%s|%s|%s|%s|%s\n' "$name" "$size_bytes" "$wwn" "$serial" "$ptuuid"
+}
+
+get_selected_raid_disks() {
+    local d name out=""
+    if [ -n "$raid_disks" ]; then
+        if [ "${explicit_target_disk:-0}" = 1 ] && [ -n "$xda" ]; then
+            out=" $xda"
+        fi
+        for d in $(printf '%s' "$raid_disks" | tr ',' ' '); do
+            name=${d##*/}
+            [ "${explicit_target_disk:-0}" = 1 ] && [ "$name" = "$xda" ] && continue
+            out="$out $name"
+        done
+    else
+        [ -n "$xda" ] && out=" $xda"
+        for d in /sys/block/*; do
+            [ -d "$d" ] || continue
+            name=${d##*/}
+            [ "$name" = "$xda" ] && continue
+            is_eligible_raid_disk "$name" || continue
+            out="$out $name"
+        done
+    fi
+    printf '%s\n' "$out" | sed 's/^ //'
+}
+
 get_all_disks() {
     local d name
     for d in /sys/block/*; do
@@ -5021,8 +5119,16 @@ This script is outdated, please download reinstall.sh again.
         cat "$frpc_config" >$initrd_dir/configs/frpc.conf
     fi
     if [ -n "$user_cmd" ]; then
-        printf '%s\n' "$user_cmd" >$initrd_dir/configs/user_cmd.sh
+        printf '%s\n' "$user_cmd" | tr -d '\r' >$initrd_dir/configs/user_cmd.sh
         chmod +x $initrd_dir/configs/user_cmd.sh
+    fi
+    if [ -n "$raid" ] && ! is_in_windows; then
+        find_main_disk
+        : >$initrd_dir/configs/raid_disks.map
+        for _rd_name in $(get_selected_raid_disks); do
+            [ -b "/dev/$_rd_name" ] || error_and_exit "RAID disk not found: /dev/$_rd_name"
+            get_raid_disk_identity "$_rd_name" >>$initrd_dir/configs/raid_disks.map
+        done
     fi
 
     # 收集 cloud-data 打包进 initrd
@@ -5724,7 +5830,7 @@ for ((_i = 0; _i < ${#OPTS2_ARR[@]}; _i++)); do
     --target-disk)
         if [ -n "${OPTS2_ARR[_i + 1]:-}" ]; then
             _pre_xda=${OPTS2_ARR[_i + 1]##*/dev/}
-            [ -b "/dev/$_pre_xda" ] && xda=$_pre_xda
+            [ -b "/dev/$_pre_xda" ] && { xda=$_pre_xda; explicit_target_disk=1; }
         fi
         ;;
     --raid)
@@ -5934,7 +6040,7 @@ EOF
     --timezone)
         [ -n "$2" ] || error_and_exit "Need value for $1"
         tz_val=$(printf "%s" "$2" | trim)
-        grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz_val" ||
+        is_timezone_valid "$tz_val" ||
             error_and_exit "Invalid $1 value: $2"
         user_timezone=$tz_val
         shift 2
@@ -6035,6 +6141,7 @@ EOF
         ;;
     --target-disk)
         xda=${2##*/dev/}
+        explicit_target_disk=1
         if ! [ -b "/dev/$xda" ]; then
             error_and_exit "Can't not find Disk $2."
         fi
@@ -6232,7 +6339,7 @@ validate_raid_fs_opts() {
                 esac
                 seen_disks="$seen_disks $rd"
             done
-            if [ -n "$xda" ] && ! printf '%s\n' "$raid_disks" | tr ',' '\n' | grep -Fqx "$xda"; then
+            if [ "${explicit_target_disk:-0}" = 1 ] && [ -n "$xda" ] && ! printf '%s\n' "$raid_disks" | tr ',' '\n' | grep -Fqx "$xda"; then
                 error_and_exit "--target-disk ($xda) must be included in --raid-disks ($raid_disks)."
             fi
         fi
@@ -6241,20 +6348,26 @@ validate_raid_fs_opts() {
             local found_disks=0 d
             if [ -n "$raid_disks" ]; then
                 for d in $(printf '%s' "$raid_disks" | tr ',' ' '); do
+                    d=${d##*/}
                     if [ ! -e "/sys/block/$d" ]; then
                         error_and_exit "RAID disk not found: /dev/$d"
                     fi
+                    case "$d" in
+                    loop* | sr* | nbd* | md* | dm-* | ram* | zram*)
+                        error_and_exit "Unsupported virtual disk in --raid-disks: /dev/$d"
+                        ;;
+                    esac
+                    [ "$(cat "/sys/block/$d/ro" 2>/dev/null || echo 1)" = 0 ] ||
+                        error_and_exit "RAID disk is read-only: /dev/$d"
+                    [ "$(cat "/sys/block/$d/size" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null ||
+                        error_and_exit "RAID disk has zero size: /dev/$d"
                     found_disks=$((found_disks + 1))
                 done
             else
                 for d in /sys/block/*; do
                     [ -d "$d" ] || continue
                     local name=${d##*/}
-                    case "$name" in
-                    loop* | sr* | nbd* | md* | dm-* | ram* | zram*) continue ;;
-                    esac
-                    [ "$(cat "$d/ro" 2>/dev/null || echo 1)" = 0 ] || continue
-                    [ "$(cat "$d/size" 2>/dev/null || echo 0)" -gt 0 ] || continue
+                    is_eligible_raid_disk "$name" || continue
                     found_disks=$((found_disks + 1))
                 done
             fi
@@ -6289,7 +6402,10 @@ resolve_default_hostname() {
         [ -n "$cur_host" ] || cur_host=$(cat /etc/hostname 2>/dev/null || true)
     fi
     cur_host=$(printf '%s' "$cur_host" | tr -d '\r' | trim)
-    if [ -n "$cur_host" ] && is_hostname_valid "$cur_host"; then
+    case "$(to_lower <<<"$cur_host")" in
+    "" | localhost | localhost.localdomain | "(none)" | none) return 0 ;;
+    esac
+    if is_hostname_valid "$cur_host"; then
         hostname=$cur_host
     fi
 }
@@ -6310,22 +6426,22 @@ resolve_default_timezone() {
         if [ -z "$tz" ] && [ -f /etc/timezone ]; then
             tz=$(head -n1 /etc/timezone 2>/dev/null | tr -d '\r' | trim)
         fi
-        if [ -n "$tz" ] && grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+        if [ -n "$tz" ] && is_timezone_valid "$tz"; then
             user_timezone=$tz
             return 0
         fi
     fi
     tz=$(curl -fsS --connect-timeout 3 -m 5 "https://ipapi.co/timezone" 2>/dev/null | tr -d '\r' | trim || true)
-    if ! grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+    if ! is_timezone_valid "$tz"; then
         raw=$(curl -fsS --connect-timeout 3 -m 5 "https://ipwho.is/" 2>/dev/null || true)
         tz=$(printf '%s' "$raw" | sed -nE 's/.*"timezone"[[:space:]]*:[[:space:]]*\{[^}]*"id"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
         [ -n "$tz" ] || tz=$(printf '%s' "$raw" | sed -nE 's/.*"timezone"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
     fi
-    if ! grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+    if ! is_timezone_valid "$tz"; then
         raw=$(curl -fsS --connect-timeout 3 -m 5 "https://worldtimeapi.org/api/ip" 2>/dev/null || true)
         tz=$(printf '%s' "$raw" | sed -nE 's/.*"timezone"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)
     fi
-    if grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz"; then
+    if is_timezone_valid "$tz"; then
         user_timezone=$tz
     else
         user_timezone=Asia/Tokyo
@@ -6337,7 +6453,9 @@ case "$distro" in
 dd | windows | netboot.xyz | talos | reset) ;;
 *)
     resolve_default_hostname
-    resolve_default_timezone
+    if ! { { [ "$distro" = ubuntu ] || is_distro_like_redhat; } && ! is_use_cloud_image; }; then
+        resolve_default_timezone
+    fi
     ;;
 esac
 
@@ -6836,6 +6954,34 @@ elif [ "$hold" = 1 ]; then
     warn false "${method_en}will start the installation environment, will not automatically reinstall."
     warn false "If you want to cancel entering, run \"$reinstall_____ reset\" before reboot."
     warn false '**********************************'
+
+elif [ -n "$raid" ]; then
+    warn false '********** RAID 安装警告 / RAID Warning **********'
+    warn false "${method_cn}后会自动开始 RAID 重装 (RAID $raid / FS ${root_fs:-ext4})。"
+    warn false '以下硬盘的所有数据都将被清除，包括所有分区！！！'
+    _raid_warn_count=0
+    if ! is_in_windows; then
+        for _rd in $(get_selected_raid_disks); do
+            _rd_sz_b=$(( $(cat "/sys/block/$_rd/size" 2>/dev/null || echo 0) * 512 ))
+            _rd_sz_gb=$(awk -v b="$_rd_sz_b" 'BEGIN{printf "%.1f GiB", b/1073741824}')
+            _rd_model=$(cat "/sys/block/$_rd/device/model" 2>/dev/null | tr -s ' ' | trim || true)
+            warn false "  /dev/$_rd  ${_rd_sz_gb}  ${_rd_model}"
+            _raid_warn_count=$((_raid_warn_count + 1))
+        done
+        if [ -z "$raid_disks" ]; then
+            warn false "共计：$_raid_warn_count 块硬盘（未指定 --raid-disks，默认使用全部符合条件的硬盘）"
+        else
+            warn false "共计：$_raid_warn_count 块硬盘"
+        fi
+    else
+        warn false "目标硬盘：${raid_disks:-ALL eligible physical disks}"
+    fi
+    warn false "如果要取消重装，请在重启前运行 \"$reinstall_____ reset\"。"
+    warn false
+    warn false "${method_en}will start automatic RAID reinstallation (RAID $raid / FS ${root_fs:-ext4})."
+    warn false 'THIS WILL ERASE ALL DATA ON THE LISTED DISKS, INCLUDING ALL PARTITIONS!!!'
+    warn false "If you want to cancel the reinstallation, run \"$reinstall_____ reset\" before reboot."
+    warn false '**************************************************'
 
 else
     warn false '********** 警告 Warning **********'
