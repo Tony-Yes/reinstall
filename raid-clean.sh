@@ -5,11 +5,22 @@
 set -u
 
 min_disks=1
-if [ "${1:-}" = "--min-disks" ]; then
-    shift
-    min_disks=${1:-1}
-    shift
-fi
+min_sectors=8388608
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --min-disks)
+            shift
+            min_disks=${1:-1}
+            shift
+            ;;
+        --min-sectors)
+            shift
+            min_sectors=${1:-8388608}
+            shift
+            ;;
+        *) break ;;
+    esac
+done
 
 if [ "$#" -eq 0 ]; then
     echo "raid-clean.sh: no target disks specified" >&2
@@ -18,6 +29,9 @@ fi
 
 case "$min_disks" in
     ''|*[!0-9]*) echo "raid-clean.sh: invalid --min-disks: $min_disks" >&2; exit 1 ;;
+esac
+case "$min_sectors" in
+    ''|*[!0-9]*) echo "raid-clean.sh: invalid --min-sectors: $min_sectors" >&2; exit 1 ;;
 esac
 
 # Pre-flight validation (read-only) before ANY array stop or disk write.
@@ -36,10 +50,24 @@ for disk in "$@"; do
     ro=$(cat "/sys/block/$name/ro" 2>/dev/null || echo 1)
     [ "$ro" = 0 ] || { echo "raid-clean.sh: target disk is read-only: $disk" >&2; exit 1; }
     sz=$(cat "/sys/block/$name/size" 2>/dev/null || echo 0)
-    [ "$sz" -ge 4194304 ] 2>/dev/null || { echo "raid-clean.sh: target disk too small (< 2 GiB): $disk" >&2; exit 1; }
-    if awk -v d="$name" '$1 ~ "^/dev/" d "($|[0-9]+$|p[0-9]+$)" {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
-        echo "raid-clean.sh: target disk or partition is currently mounted: $disk" >&2
-        exit 1
+    [ "$sz" -ge "$min_sectors" ] 2>/dev/null || { echo "raid-clean.sh: target disk too small (< $((min_sectors / 2048)) MiB): $disk" >&2; exit 1; }
+    while read -r _mdev _mrest; do
+        case "$_mdev" in
+            "/dev/$name"|"/dev/$name"[0-9]*|"/dev/$name"p[0-9]*)
+                echo "raid-clean.sh: target disk or partition is currently mounted: $disk ($_mdev)" >&2
+                exit 1
+                ;;
+        esac
+    done </proc/mounts
+    if [ -r /proc/swaps ]; then
+        while read -r _sdev _srest; do
+            case "$_sdev" in
+                "/dev/$name"|"/dev/$name"[0-9]*|"/dev/$name"p[0-9]*)
+                    echo "raid-clean.sh: target disk or partition is active swap: $disk ($_sdev)" >&2
+                    exit 1
+                    ;;
+            esac
+        done </proc/swaps
     fi
     for _h in /sys/block/"$name"/holders/* /sys/block/"$name"/"$name"*/holders/*; do
         [ -e "$_h" ] || continue
@@ -91,6 +119,10 @@ if command -v mdadm >/dev/null 2>&1; then
         done
         if [ "$has_target" = 1 ] && [ "$has_other" = 1 ]; then
             echo "raid-clean.sh: refusing to stop /dev/$md_name (mixes target and non-target disks)" >&2
+            exit 1
+        fi
+        if [ "$has_target" = 0 ] && { [ "$md_name" = md0 ] || [ "$md_name" = md1 ]; }; then
+            echo "raid-clean.sh: refusing to wipe: /dev/$md_name is occupied by a non-target MD array" >&2
             exit 1
         fi
         if [ "$has_target" = 1 ]; then

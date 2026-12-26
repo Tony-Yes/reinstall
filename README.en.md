@@ -40,7 +40,7 @@ certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstal
 | `--bbr` | Flag | All Linux | Enables BBR + `fq` + `tcp_mtu_probing = 1` + `tcp_slow_start_after_idle = 0` |
 | `--swap` | Positive int (MB) | All Linux | Creates persistent `/swapfile` and adds `/etc/fstab` entry (with free-space & `btrfs` NOCOW checks) |
 | `--fail2ban` | Flag | All Linux | Opt-in; installs and enables `fail2ban` (adapts `--ssh-port` and `allowipv6 = auto`) |
-| `--cmd` | `"command/script"` | All Linux | Runs once after first boot online (prefers `bash`, falls back to POSIX `sh`); logs to `/var/log/reinstall-user-cmd.log` and cleans up only on exit code `0` |
+| `--cmd` | `"command/script"` | All Linux | Runs once after first boot online (prefers `bash`, falls back to POSIX `sh`); logs to `/var/log/reinstall-user-cmd.log`, cleans up on exit code `0`, and stops retrying after up to 3 failed boots (preserving script and log) |
 
 > **Notes**:
 >

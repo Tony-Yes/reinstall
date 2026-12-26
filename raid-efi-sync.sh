@@ -14,14 +14,14 @@ shift 3
 all_disks="$*"
 
 efi_src="${target_root%/}/${efi_rel#/}"
-[ -d "$efi_src" ] || { echo "raid-efi-sync.sh: missing $efi_src" >&2; exit 0; }
+[ -d "$efi_src" ] || { echo "raid-efi-sync.sh: missing $efi_src" >&2; exit 1; }
 
 primary_disk=${1##*/}
 mounted_esp=$(awk -v mp="$efi_src" '$2==mp && $1 ~ /^\/dev\// {print $1; exit}' /proc/mounts 2>/dev/null || true)
 [ -n "$mounted_esp" ] || mounted_esp=$(mount | awk -v mp="$efi_src" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
 if [ -z "$mounted_esp" ]; then
-    echo "raid-efi-sync.sh: cannot determine primary ESP for $efi_src; skipping" >&2
-    exit 0
+    echo "raid-efi-sync.sh: cannot determine primary ESP for $efi_src" >&2
+    exit 1
 fi
 run_target_cmd() {
     _rtc_cmd=$1
@@ -167,7 +167,8 @@ fi
 mnt_tmp=/tmp/raid-efi-sync-mnt
 mkdir -p "$mnt_tmp"
 sec_total=0
-sec_ok=0
+sec_files_ok=0
+sec_nvram_fail=0
 
 for sec in $all_disks; do
     sec_disk=${sec##*/}
@@ -196,15 +197,12 @@ for sec in $all_disks; do
     mkfs_vfat "$esp_dev" >/dev/null || { echo "raid-efi-sync.sh: mkfs.vfat failed on $esp_dev" >&2; continue; }
     sync_ok=0
     if mount -t vfat "$esp_dev" "$mnt_tmp" 2>/dev/null || mount "$esp_dev" "$mnt_tmp"; then
-        rm -rf "$mnt_tmp/EFI" 2>/dev/null || true
         if cp -r "$efi_src/." "$mnt_tmp/"; then
             loader_rel=$(echo "$loader" | sed 's|^\\||' | tr '\\' '/')
-            if [ -n "$loader_rel" ] && [ -f "$mnt_tmp/$loader_rel" ]; then
-                sync_ok=1
-            elif [ -z "$loader_rel" ] && [ -d "$mnt_tmp/EFI" ]; then
+            if [ -n "$loader_rel" ] && [ -s "$mnt_tmp/$loader_rel" ]; then
                 sync_ok=1
             else
-                echo "raid-efi-sync.sh: loader $loader_rel missing after copy on $esp_dev" >&2
+                echo "raid-efi-sync.sh: loader ${loader_rel:-<missing>} missing or empty after copy on $esp_dev" >&2
             fi
         else
             echo "raid-efi-sync.sh: copy failed on $esp_dev" >&2
@@ -218,6 +216,7 @@ for sec in $all_disks; do
         echo "raid-efi-sync.sh: [WARN] secondary EFI sync incomplete on /dev/$sec_disk ($esp_dev); skipping efibootmgr" >&2
         continue
     fi
+    sec_files_ok=$((sec_files_ok + 1))
     if [ -n "$loader" ] && run_efibootmgr >/dev/null 2>&1; then
         sec_label="${label_prefix}-${sec_disk}"
         part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
@@ -228,13 +227,12 @@ for sec in $all_disks; do
             }'); do
             run_efibootmgr -b "$old_num" -B >/dev/null 2>&1 || true
         done
-        if run_efibootmgr -c -d "/dev/$sec_disk" -p "$part_num" -L "$sec_label" -l "$loader"; then
-            sec_ok=$((sec_ok + 1))
-        else
-            echo "raid-efi-sync.sh: efibootmgr -c failed on /dev/$sec_disk" >&2
+        if ! run_efibootmgr -c -d "/dev/$sec_disk" -p "$part_num" -L "$sec_label" -l "$loader"; then
+            echo "raid-efi-sync.sh: [WARN] efibootmgr -c failed on /dev/$sec_disk" >&2
+            sec_nvram_fail=$((sec_nvram_fail + 1))
         fi
     else
-        sec_ok=$((sec_ok + 1))
+        echo "raid-efi-sync.sh: [WARN] efibootmgr unavailable; files synced on /dev/$sec_disk without NVRAM entry" >&2
     fi
 done
 
@@ -249,9 +247,12 @@ if [ -n "$primary_bootnum" ] && run_efibootmgr >/dev/null 2>&1; then
     fi
 fi
 
-if [ "$sec_total" -gt 0 ] && [ "$sec_ok" -eq 0 ]; then
-    echo "raid-efi-sync.sh: [ERROR] All $sec_total secondary EFI sync(s) failed; UEFI redundancy is NOT active!" >&2
+if [ "$sec_total" -gt 0 ] && [ "$sec_files_ok" -lt "$sec_total" ]; then
+    echo "raid-efi-sync.sh: [ERROR] Secondary EFI file sync succeeded on $sec_files_ok/$sec_total disk(s); UEFI redundancy is incomplete!" >&2
     exit 1
+fi
+if [ "$sec_nvram_fail" -gt 0 ]; then
+    echo "raid-efi-sync.sh: [WARN] NVRAM entry registration failed on $sec_nvram_fail/$sec_total secondary disk(s)." >&2
 fi
 
 exit 0

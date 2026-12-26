@@ -396,10 +396,57 @@ is_hostname_valid() {
         [ "${#1}" -le 64 ]
 }
 
+is_iana_timezone_namespace() {
+    local tz=$1 top=${1%%/*}
+    case "$top" in
+    UTC | GMT | Etc | Africa | America | Antarctica | Arctic | Asia | Atlantic | Australia | Europe | Indian | Pacific | US | Canada | Brazil | Mexico | Chile | CET | CST6CDT | EET | EST | EST5EDT | HST | MET | MST | MST7MDT | PST8PDT | WET) ;;
+    *) return 1 ;;
+    esac
+    case "$tz" in
+    Etc/* | GMT* | CST6CDT | EST5EDT | MST7MDT | PST8PDT) return 0 ;;
+    *[0-9]) return 1 ;;
+    esac
+    return 0
+}
+
+get_windows_iana_timezone() {
+    command -v powershell >/dev/null 2>&1 || return 1
+    powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '
+$id = [System.TimeZoneInfo]::Local.Id
+$iana = $null
+if ([System.TimeZoneInfo].GetMethod("TryConvertWindowsIdToIanaId", [type[]]@([string], [string].MakeByRefType()))) {
+    [void][System.TimeZoneInfo]::TryConvertWindowsIdToIanaId($id, [ref]$iana)
+}
+if (-not $iana) {
+    $map = @{
+        "UTC"="Etc/UTC"; "GMT Standard Time"="Europe/London"; "China Standard Time"="Asia/Shanghai";
+        "Taipei Standard Time"="Asia/Taipei"; "Tokyo Standard Time"="Asia/Tokyo"; "Korea Standard Time"="Asia/Seoul";
+        "Singapore Standard Time"="Asia/Singapore"; "SE Asia Standard Time"="Asia/Bangkok"; "India Standard Time"="Asia/Kolkata";
+        "Eastern Standard Time"="America/New_York"; "Central Standard Time"="America/Chicago"; "Mountain Standard Time"="America/Denver";
+        "Pacific Standard Time"="America/Los_Angeles"; "W. Europe Standard Time"="Europe/Berlin"; "Central Europe Standard Time"="Europe/Budapest";
+        "Romance Standard Time"="Europe/Paris"; "Russian Standard Time"="Europe/Moscow"; "AUS Eastern Standard Time"="Australia/Sydney"
+    }
+    if ($map.ContainsKey($id)) { $iana = $map[$id] }
+}
+if ($iana) { Write-Output $iana }
+' 2>/dev/null | tr -d '\r' | head -n1
+}
+
 is_timezone_valid() {
     local tz=$1
     grep -Eq '^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$' <<<"$tz" || return 1
+    is_iana_timezone_namespace "$tz" || return 1
     if is_in_windows; then
+        if command -v powershell >/dev/null 2>&1; then
+            local ps_res
+            ps_res=$(powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
+if ([System.TimeZoneInfo].GetMethod('TryConvertIanaIdToWindowsId', [type[]]@([string], [string].MakeByRefType()))) {
+    \$w = \$null
+    if ([System.TimeZoneInfo]::TryConvertIanaIdToWindowsId('$tz', [ref]\$w)) { 'OK' } else { 'BAD' }
+} else { 'SKIP' }
+" 2>/dev/null | tr -d '\r' | head -n1 || true)
+            [ "$ps_res" = BAD ] && return 1
+        fi
         return 0
     fi
     if [ -d /usr/share/zoneinfo ] && { [ -f /usr/share/zoneinfo/zone1970.tab ] || [ -f /usr/share/zoneinfo/zone.tab ]; }; then
@@ -407,8 +454,12 @@ is_timezone_valid() {
         return 1
     fi
     if command -v timedatectl >/dev/null 2>&1; then
-        timedatectl list-timezones 2>/dev/null | grep -Fqx "$tz" && return 0
-        return 1
+        local _tz_list
+        _tz_list=$(timedatectl list-timezones 2>/dev/null || true)
+        if [ -n "$_tz_list" ]; then
+            printf '%s\n' "$_tz_list" | grep -Fqx "$tz" && return 0
+            return 1
+        fi
     fi
     return 0
 }
@@ -3202,17 +3253,59 @@ save_password() {
     fi
 }
 
+get_min_raid_sectors() {
+    case "${distro:-}" in
+    alpine) echo 6291456 ;;
+    ubuntu | nixos) echo 12582912 ;;
+    *) echo 8388608 ;;
+    esac
+}
+
 is_eligible_raid_disk() {
     local name=${1##*/}
     local d="/sys/block/$name"
+    local min_sec
+    min_sec=$(get_min_raid_sectors)
     [ -d "$d" ] || return 1
     case "$name" in
     loop* | sr* | nbd* | md* | dm-* | ram* | zram*) return 1 ;;
     esac
     [ "$(cat "$d/removable" 2>/dev/null || echo 0)" = 0 ] || return 1
     [ "$(cat "$d/ro" 2>/dev/null || echo 1)" = 0 ] || return 1
-    [ "$(cat "$d/size" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null || return 1
+    [ "$(cat "$d/size" 2>/dev/null || echo 0)" -ge "$min_sec" ] 2>/dev/null || return 1
     return 0
+}
+
+get_windows_raid_disks_info() {
+    command -v powershell >/dev/null 2>&1 || return 1
+    local min_bytes=$(( $(get_min_raid_sectors) * 512 ))
+    powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
+\$minBytes = [int64]$min_bytes
+\$disks = Get-Disk | Where-Object {
+    \$_.BusType -notin @('USB','File Backed Virtual','Spaces') -and
+    (-not \$_.IsReadOnly) -and
+    (-not \$_.IsOffline) -and
+    \$_.Size -ge \$minBytes
+} | Sort-Object -Property @{Expression={ -not (\$_.IsSystem -or \$_.IsBoot) }}, Number
+foreach (\$d in \$disks) {
+    \$wwn = ''
+    if (\$d.UniqueIdFormat -in @(2,3) -or \$d.UniqueId -match '^(?i)(0x|naa\.|eui\.)?[0-9a-f:-]{16,}$') {
+        \$wwn = (\$d.UniqueId -replace '[| \\r:-]','').ToLower() -replace '^(0x|naa\\.|eui\\.)',''
+    }
+    \$ser = if (\$d.SerialNumber) { (\$d.SerialNumber -replace '[| \\r]','').Trim() } else { '' }
+    \$pt = ''
+    if (\$d.Guid) { \$pt = (\$d.Guid -replace '[{}| \\r]','').ToLower() }
+    elseif (\$d.Signature) { \$pt = ('{0:x8}' -f [uint32]\$d.Signature) }
+    Write-Output ('win_disk{0}|{1}|{2}|{3}|{4}' -f \$d.Number, \$d.Size, \$wwn, \$ser, \$pt)
+}
+" 2>/dev/null | tr -d '\r'
+}
+
+write_windows_raid_disks_map() {
+    local map_file=$1 info
+    info=$(get_windows_raid_disks_info) || return 1
+    [ -n "$info" ] || return 1
+    printf '%s\n' "$info" >"$map_file"
 }
 
 normalize_wwn() {
@@ -5122,13 +5215,26 @@ This script is outdated, please download reinstall.sh again.
         printf '%s\n' "$user_cmd" | tr -d '\r' >$initrd_dir/configs/user_cmd.sh
         chmod +x $initrd_dir/configs/user_cmd.sh
     fi
-    if [ -n "$raid" ] && ! is_in_windows; then
-        find_main_disk
-        : >$initrd_dir/configs/raid_disks.map
-        for _rd_name in $(get_selected_raid_disks); do
-            [ -b "/dev/$_rd_name" ] || error_and_exit "RAID disk not found: /dev/$_rd_name"
-            get_raid_disk_identity "$_rd_name" >>$initrd_dir/configs/raid_disks.map
-        done
+    if [ -n "$raid" ]; then
+        if is_in_windows; then
+            write_windows_raid_disks_map "$initrd_dir/configs/raid_disks.map" || true
+            [ -s "$initrd_dir/configs/raid_disks.map" ] || error_and_exit "Failed to collect Windows RAID disk identities."
+        else
+            find_main_disk
+            : >$initrd_dir/configs/raid_disks.map
+            _sel_rd=$(get_selected_raid_disks)
+            for _rd_name in $_sel_rd; do
+                [ -b "/dev/$_rd_name" ] || error_and_exit "RAID disk not found: /dev/$_rd_name"
+                _rd_id=$(get_raid_disk_identity "$_rd_name")
+                if [ -n "$raid_disks" ]; then
+                    IFS='|' read -r _id_n _id_sz _id_wwn _id_ser _id_pt <<<"$_rd_id"
+                    if [ -z "$_id_wwn" ] && [ -z "$_id_ser" ] && [ -z "$_id_pt" ]; then
+                        error_and_exit "RAID disk /dev/$_rd_name has no WWN/Serial/PTUUID; create a GPT partition table on /dev/$_rd_name first when using --raid-disks."
+                    fi
+                fi
+                printf '%s\n' "$_rd_id" >>$initrd_dir/configs/raid_disks.map
+            done
+        fi
     fi
 
     # 收集 cloud-data 打包进 initrd
@@ -6344,8 +6450,21 @@ validate_raid_fs_opts() {
             fi
         fi
 
-        if ! is_in_windows; then
-            local found_disks=0 d
+        if is_in_windows; then
+            if [ -n "$raid_disks" ]; then
+                error_and_exit "Windows host does not support Linux device names in --raid-disks; omit --raid-disks to use all eligible disks."
+            fi
+            if command -v powershell >/dev/null 2>&1; then
+                local _win_info _win_cnt
+                _win_info=$(get_windows_raid_disks_info || true)
+                _win_cnt=$(printf '%s\n' "$_win_info" | grep -c . || true)
+                if [ "$_win_cnt" -lt "$min_disks" ]; then
+                    error_and_exit "RAID $raid requires at least $min_disks eligible disks, found $_win_cnt."
+                fi
+            fi
+        else
+            local found_disks=0 d min_sec
+            min_sec=$(get_min_raid_sectors)
             if [ -n "$raid_disks" ]; then
                 for d in $(printf '%s' "$raid_disks" | tr ',' ' '); do
                     d=${d##*/}
@@ -6357,10 +6476,12 @@ validate_raid_fs_opts() {
                         error_and_exit "Unsupported virtual disk in --raid-disks: /dev/$d"
                         ;;
                     esac
+                    [ "$(cat "/sys/block/$d/removable" 2>/dev/null || echo 0)" = 0 ] ||
+                        error_and_exit "Removable disk is not allowed in --raid-disks: /dev/$d"
                     [ "$(cat "/sys/block/$d/ro" 2>/dev/null || echo 1)" = 0 ] ||
                         error_and_exit "RAID disk is read-only: /dev/$d"
-                    [ "$(cat "/sys/block/$d/size" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null ||
-                        error_and_exit "RAID disk has zero size: /dev/$d"
+                    [ "$(cat "/sys/block/$d/size" 2>/dev/null || echo 0)" -ge "$min_sec" ] 2>/dev/null ||
+                        error_and_exit "RAID disk too small (< $((min_sec / 2048)) MiB): /dev/$d"
                     found_disks=$((found_disks + 1))
                 done
             else
@@ -6413,7 +6534,13 @@ resolve_default_hostname() {
 resolve_default_timezone() {
     [ -z "$user_timezone" ] || return 0
     local tz="" raw=""
-    if ! is_in_windows && ! is_in_liveos; then
+    if is_in_windows; then
+        tz=$(get_windows_iana_timezone || true)
+        if [ -n "$tz" ] && is_timezone_valid "$tz"; then
+            user_timezone=$tz
+            return 0
+        fi
+    elif ! is_in_liveos; then
         if [ -e /etc/localtime ]; then
             raw=$(readlink -f /etc/localtime 2>/dev/null || true)
             case "$raw" in
@@ -6974,7 +7101,18 @@ elif [ -n "$raid" ]; then
             warn false "共计：$_raid_warn_count 块硬盘"
         fi
     else
-        warn false "目标硬盘：${raid_disks:-ALL eligible physical disks}"
+        _win_list=$(get_windows_raid_disks_info 2>/dev/null || true)
+        if [ -n "$_win_list" ]; then
+            while IFS='|' read -r _wn _wsz _www _wser _wpt; do
+                [ -n "$_wn" ] || continue
+                _wgb=$(awk -v b="$_wsz" 'BEGIN{printf "%.1f GiB", b/1073741824}')
+                warn false "  $_wn  ${_wgb}  ${_wser:-no-serial}"
+                _raid_warn_count=$((_raid_warn_count + 1))
+            done <<<"$_win_list"
+            warn false "共计：$_raid_warn_count 块硬盘（Windows 宿主机默认使用全部符合条件的固定硬盘）"
+        else
+            warn false "目标硬盘：${raid_disks:-ALL eligible physical disks}"
+        fi
     fi
     warn false "如果要取消重装，请在重启前运行 \"$reinstall_____ reset\"。"
     warn false

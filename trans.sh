@@ -2709,6 +2709,14 @@ apply_persistent_swap() {
                 chmod 0600 "$swapfile" && mkswap "$swapfile" >/dev/null && swap_ok=1
         fi
     fi
+    if [ "$swap_ok" = 1 ] && [ "$target_fs" = btrfs ]; then
+        if swapon "$swapfile" 2>/dev/null; then
+            swapoff "$swapfile" 2>/dev/null || true
+        else
+            echo "[WARN] Btrfs swapon verification failed; skipping swap."
+            swap_ok=0
+        fi
+    fi
     if [ "$swap_ok" = 1 ]; then
         grep -qs '^/swapfile ' "$os_dir/etc/fstab" || echo '/swapfile none swap sw 0 0' >>"$os_dir/etc/fstab"
         if [ -f "$os_dir/etc/alpine-release" ]; then
@@ -2795,6 +2803,7 @@ apply_fail2ban() {
         fi
         printf '%s\n' '[sshd]' 'enabled = true' "backend = $f2b_backend" "port = $port" \
             >"$os_dir/etc/fail2ban/jail.d/reinstall-sshd.conf"
+        chroot "$os_dir" fail2ban-client --test >/dev/null 2>&1 || echo "[WARN] fail2ban configuration test failed."
         chroot "$os_dir" systemctl enable fail2ban || echo "[WARN] Failed to enable fail2ban service."
     fi
 }
@@ -3702,7 +3711,8 @@ resolve_raid_disks_from_map() {
     while IFS='|' read -r orig sz wwn serial ptuuid || [ -n "$orig" ]; do
         [ -n "$orig" ] || continue
         wwn=$(printf '%s' "$wwn" | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
-        ptuuid=$(printf '%s' "$ptuuid" | tr 'A-F' 'a-f')
+        serial=$(printf '%s' "$serial" | tr -d '| \r')
+        ptuuid=$(printf '%s' "$ptuuid" | tr 'A-F' 'a-f' | tr -d '| \r')
         local sz_any_wwn=0 sz_any_ser=0 sz_any_pt=0 matched_tier=""
         while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
             [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
@@ -3741,10 +3751,8 @@ resolve_raid_disks_from_map() {
             [ "$matches" -gt 1 ] && { rm -f "$cands_file"; error_and_exit "Ambiguous RAID disk '$orig' by ptuuid ($matches matches)."; }
             [ "$matches" -eq 1 ] && matched_tier=ptuuid
         fi
-        if [ -z "$matched_tier" ] &&
-            { [ -z "$wwn" ] || [ "$sz_any_wwn" = 0 ]; } &&
-            { [ -z "$serial" ] || [ "$sz_any_ser" = 0 ]; } &&
-            { [ -z "$ptuuid" ] || [ "$sz_any_pt" = 0 ]; }; then
+        if [ -z "$matched_tier" ] && [ -z "$raid_disks" ] &&
+            [ -z "$wwn" ] && [ -z "$serial" ] && [ -z "$ptuuid" ]; then
             matches=0; match_name=""
             while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
                 [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
@@ -3778,31 +3786,9 @@ get_raid_disks() {
     *) error_and_exit "Invalid raid level: $raid" ;;
     esac
 
-    if [ -s /configs/raid_disks.map ]; then
-        list=$(resolve_raid_disks_from_map /configs/raid_disks.map)
-        count=$(printf '%s\n' "$list" | wc -w)
-    elif [ -n "$raid_disks" ]; then
-        for d in $(printf '%s' "$raid_disks" | tr ',' ' '); do
-            d=${d##*/}
-            [ -e "/sys/block/$d" ] || error_and_exit "RAID disk not found: /dev/$d"
-            list="$list $d"
-            count=$((count + 1))
-        done
-    else
-        [ -n "$xda" ] && { list=" $xda"; count=1; }
-        for d in $(get_all_disks); do
-            name=${d##*/}
-            [ "$name" = "$xda" ] && continue
-            case "$name" in
-            loop* | sr* | nbd* | md* | dm-* | ram* | zram*) continue ;;
-            esac
-            [ "$(cat "/sys/block/$name/removable" 2>/dev/null || echo 0)" = 0 ] || continue
-            [ "$(cat "/sys/block/$name/ro" 2>/dev/null || echo 1)" = 0 ] || continue
-            [ "$(cat "/sys/block/$name/size" 2>/dev/null || echo 0)" -gt 0 ] || continue
-            list="$list $name"
-            count=$((count + 1))
-        done
-    fi
+    [ -s /configs/raid_disks.map ] || error_and_exit "Missing or empty /configs/raid_disks.map; refusing to guess RAID disks."
+    list=$(resolve_raid_disks_from_map /configs/raid_disks.map)
+    count=$(printf '%s\n' "$list" | wc -w)
 
     if [ "$count" -lt "$min_disks" ]; then
         error_and_exit "RAID $raid requires at least $min_disks disks, found $count."
@@ -3848,15 +3834,33 @@ stop_target_md_arrays() {
 }
 
 wipe_raid_disks() {
-    local disks="$1" d p sectors _h _hn
+    local disks="$1" d p sectors _h _hn min_sectors=8388608 _mdev _mrest _sdev _srest
+    case "${distro:-}" in
+    alpine) min_sectors=6291456 ;;
+    ubuntu | nixos) min_sectors=12582912 ;;
+    *) min_sectors=8388608 ;;
+    esac
     # Pre-flight validation before stopping arrays or wiping disks
     for d in $disks; do
         [ -b "/dev/$d" ] || error_and_exit "RAID disk not found: /dev/$d"
         [ "$(cat "/sys/block/$d/ro" 2>/dev/null || echo 1)" = 0 ] || error_and_exit "RAID disk is read-only: /dev/$d"
         sectors=$(cat "/sys/block/$d/size" 2>/dev/null || echo 0)
-        [ "$sectors" -ge 4194304 ] 2>/dev/null || error_and_exit "RAID disk too small (< 2 GiB): /dev/$d"
-        if awk -v d="$d" '$1 ~ "^/dev/" d "($|[0-9]+$|p[0-9]+$)" {found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
-            error_and_exit "RAID disk or partition is currently mounted: /dev/$d"
+        [ "$sectors" -ge "$min_sectors" ] 2>/dev/null || error_and_exit "RAID disk too small (< $((min_sectors / 2048)) MiB): /dev/$d"
+        while read -r _mdev _mrest; do
+            case "$_mdev" in
+            "/dev/$d" | "/dev/$d"[0-9]* | "/dev/$d"p[0-9]*)
+                error_and_exit "RAID disk or partition is currently mounted: /dev/$d ($_mdev)"
+                ;;
+            esac
+        done </proc/mounts
+        if [ -r /proc/swaps ]; then
+            while read -r _sdev _srest; do
+                case "$_sdev" in
+                "/dev/$d" | "/dev/$d"[0-9]* | "/dev/$d"p[0-9]*)
+                    error_and_exit "RAID disk or partition is active swap: /dev/$d ($_sdev)"
+                    ;;
+                esac
+            done </proc/swaps
         fi
         for _h in /sys/block/"$d"/holders/* /sys/block/"$d"/"$d"*/holders/*; do
             [ -e "$_h" ] || continue
@@ -4144,15 +4148,12 @@ sync_raid_efi_trans() {
         umount "$esp_dev" 2>/dev/null || true
         mkfs.fat -F 32 "$esp_dev" >/dev/null || { echo "warn: mkfs.fat failed on $esp_dev"; continue; }
         if mount -t vfat "$esp_dev" "$mnt_tmp" 2>/dev/null || mount "$esp_dev" "$mnt_tmp"; then
-            rm -rf "$mnt_tmp/EFI" 2>/dev/null || true
             if cp -r "$efi_src/." "$mnt_tmp/"; then
                 loader_rel=$(echo "$loader" | sed 's|^\\||' | tr '\\' '/')
-                if [ -n "$loader_rel" ] && [ -f "$mnt_tmp/$loader_rel" ]; then
-                    sync_ok=1
-                elif [ -z "$loader_rel" ] && [ -d "$mnt_tmp/EFI" ]; then
+                if [ -n "$loader_rel" ] && [ -s "$mnt_tmp/$loader_rel" ]; then
                     sync_ok=1
                 else
-                    echo "warn: loader $loader_rel missing after copy on $esp_dev"
+                    echo "warn: loader ${loader_rel:-<missing>} missing or empty after copy on $esp_dev"
                 fi
             else
                 echo "warn: copy failed on $esp_dev"
@@ -4248,7 +4249,7 @@ for sec in \$disks; do
         stage="\$mnt_tmp/.reinstall-esp-new"
         bak="\$mnt_tmp/.reinstall-esp-old"
         rm -rf "\$stage" "\$bak" 2>/dev/null || true
-        if mkdir -p "\$stage" && cp -r "\$EFI_DIR/." "\$stage/" 2>/dev/null && [ -d "\$stage/EFI" ]; then
+        if mkdir -p "\$stage" && cp -r "\$EFI_DIR/." "\$stage/" 2>/dev/null && [ -d "\$stage/EFI" ] && find "\$stage/EFI" -maxdepth 3 -type f -size +0c -iname '*.efi' 2>/dev/null | grep -q .; then
             mkdir -p "\$bak"
             [ -d "\$mnt_tmp/EFI" ] && mv "\$mnt_tmp/EFI" "\$bak/EFI" 2>/dev/null || true
             if [ -d "\$stage/loader" ] && [ -d "\$mnt_tmp/loader" ]; then
@@ -4261,8 +4262,10 @@ for sec in \$disks; do
                 for item in "\$stage"/*; do
                     [ -e "\$item" ] || continue
                     iname=\${item##*/}
-                    rm -rf "\$mnt_tmp/\$iname" 2>/dev/null || true
-                    mv "\$item" "\$mnt_tmp/\$iname" 2>/dev/null || true
+                    [ -e "\$mnt_tmp/\$iname" ] && mv "\$mnt_tmp/\$iname" "\$bak/\$iname" 2>/dev/null || true
+                    if ! mv "\$item" "\$mnt_tmp/\$iname" 2>/dev/null; then
+                        [ -e "\$bak/\$iname" ] && mv "\$bak/\$iname" "\$mnt_tmp/\$iname" 2>/dev/null || true
+                    fi
                 done
                 rm -rf "\$bak" "\$stage" 2>/dev/null || true
             else

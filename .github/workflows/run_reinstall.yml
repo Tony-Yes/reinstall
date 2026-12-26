@@ -4,7 +4,26 @@ on:
   push:
     paths:
       - "reinstall.*"
+      - "trans.sh"
+      - "debian.cfg"
+      - "raid-clean.sh"
+      - "raid-efi-sync.sh"
+      - "get-xda.sh"
+      - ".github/workflows/run_reinstall.yml"
 jobs:
+  validate:
+    name: 语法与新参数校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          bash -n reinstall.sh trans.sh get-xda.sh raid-clean.sh raid-efi-sync.sh
+          sh -n raid-clean.sh raid-efi-sync.sh
+          sudo bash reinstall.sh --debug --username x --password x debian 13 --fs btrfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
+          sudo bash reinstall.sh --debug --username x --password x ubuntu 24.04 --fs xfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
+          sudo bash reinstall.sh --debug --username x --password x alpine --fs btrfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
+          sudo bash reinstall.sh --debug --username x --password x arch --fs btrfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
+          sudo bash reinstall.sh --debug --username x --password x nixos --fs btrfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
   run:
     name: 运行主程序
     strategy:

@@ -40,7 +40,7 @@ certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstal
 | `--bbr` | 开关 | 全部 Linux | 开启 BBR + `fq` + `tcp_mtu_probing = 1` + `tcp_slow_start_after_idle = 0` |
 | `--swap` | 正整数（MB） | 全部 Linux | 创建持久化 `/swapfile` 并写入 `/etc/fstab`（兼容 `btrfs` 与 RAID） |
 | `--fail2ban` | 开关 | 全部 Linux | 默认不安装；传参后安装并启用 `fail2ban`（自动适配 `--ssh-port` 与 `allowipv6 = auto`） |
-| `--cmd` | `"命令或脚本"` | 全部 Linux | 首次开机联网后自动执行一次（优先 `bash`，无 `bash` 时回退 POSIX `sh`），日志写入 `/var/log/reinstall-user-cmd.log`，仅退出码为 `0` 时自清理 |
+| `--cmd` | `"命令或脚本"` | 全部 Linux | 首次开机联网后自动执行一次（优先 `bash`，无 `bash` 时回退 POSIX `sh`），日志写入 `/var/log/reinstall-user-cmd.log`，退出码为 `0` 时自清理，失败最多重试 3 次后停止重试并保留脚本与日志 |
 
 > **注意**：
 >
