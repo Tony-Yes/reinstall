@@ -6190,6 +6190,31 @@ validate_raid_fs_opts() {
         error_and_exit "Ubuntu --raid/--fs requires default cloud-image mode; remove --installer."
     fi
 
+    if [ "$distro" = debian ] && [ "$root_fs" = btrfs ] && is_digit "$releasever" && [ "$releasever" -le 10 ]; then
+        error_and_exit "Debian $releasever does not support --fs btrfs (kernel < 5.0 / legacy btrfs); use ext4/xfs or Debian 11+."
+    fi
+
+    if [ "$distro" = ubuntu ] && [ "$releasever" = 18.04 ] && [ "$root_fs" = btrfs ] && [ -n "$user_swap" ]; then
+        error_and_exit "Ubuntu 18.04 (kernel 4.15 < 5.0) does not support --swap on btrfs; use ext4/xfs, omit --swap, or use Ubuntu 20.04+."
+    fi
+
+    if [ "$distro" = centos ] && [ "$releasever" = 7 ] && [ "$enable_bbr" = 1 ]; then
+        error_and_exit "CentOS 7 (kernel 3.10 < 4.9) does not support --bbr."
+    fi
+
+    if [ "$distro" = gentoo ] && [ "$enable_fail2ban" = 1 ]; then
+        error_and_exit "Gentoo does not support --fail2ban."
+    fi
+
+    if { [ "$distro" = fnos ] || [ "$distro" = fygoos ]; } && { [ -n "$user_swap" ] || [ "$enable_fail2ban" = 1 ]; }; then
+        error_and_exit "$distro does not support --swap or --fail2ban."
+    fi
+
+    if { [ "$distro" = ubuntu ] || is_distro_like_redhat; } && ! is_use_cloud_image &&
+        { [ "$enable_bbr" = 1 ] || [ -n "$user_swap" ] || [ "$enable_fail2ban" = 1 ] || [ -n "$user_cmd" ] || [ -n "$user_timezone" ]; }; then
+        error_and_exit "$distro --installer mode does not support --bbr/--swap/--fail2ban/--cmd/--timezone; remove --installer to use default cloud-image mode."
+    fi
+
     if [ -n "$raid" ]; then
         local min_disks
         case "$raid" in
@@ -6198,6 +6223,19 @@ validate_raid_fs_opts() {
         6 | 10) min_disks=4 ;;
         *) error_and_exit "Invalid --raid value: $raid" ;;
         esac
+
+        if [ -n "$raid_disks" ]; then
+            local seen_disks="" rd
+            for rd in $(printf '%s' "$raid_disks" | tr ',' ' '); do
+                case " $seen_disks " in
+                *" $rd "*) error_and_exit "Duplicate disk in --raid-disks: $rd" ;;
+                esac
+                seen_disks="$seen_disks $rd"
+            done
+            if [ -n "$xda" ] && ! printf '%s\n' "$raid_disks" | tr ',' '\n' | grep -Fqx "$xda"; then
+                error_and_exit "--target-disk ($xda) must be included in --raid-disks ($raid_disks)."
+            fi
+        fi
 
         if ! is_in_windows; then
             local found_disks=0 d

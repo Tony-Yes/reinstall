@@ -32,8 +32,8 @@ certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstal
 
 | 参数 | 可选值 | 适用系统 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `--fs` | `ext4` \| `xfs` \| `btrfs` | Debian / Ubuntu / Alpine / Arch / NixOS | 根文件系统，默认 `ext4`；单盘 `xfs`/`btrfs` 自动划分独立 512 MB `ext4` `/boot` |
-| `--raid` | `0` \| `1` \| `5` \| `6` \| `10` | Debian / Ubuntu / Alpine / Arch / NixOS | 软 RAID（0/1 ≥ 2 盘，5 ≥ 3 盘，6/10 ≥ 4 盘）；`md0` 为 RAID 1（1 GB `ext4` `/boot`），`md1` 为 RAID-N `/`；UEFI 自动同步所有成员盘 ESP 并注册启动项 |
+| `--fs` | `ext4` \| `xfs` \| `btrfs` | Debian<br>Ubuntu<br>Alpine<br>Arch<br>NixOS | 根文件系统，默认 `ext4`；单盘 `xfs`/`btrfs` 自动划分独立 512 MB `ext4` `/boot` |
+| `--raid` | `0` \| `1` \| `5` \| `6` \| `10` | 同上 | 软 RAID（0/1 ≥ 2 盘，5 ≥ 3 盘，6/10 ≥ 4 盘）；`md0` 为 RAID 1（1 GB `ext4` `/boot`），`md1` 为 RAID-N `/`；UEFI 自动同步所有成员盘 ESP 并注册启动项 |
 | `--raid-disks` | `sda,sdb,...` | 同上 | 可选，逗号分隔成员盘；不传时默认使用本机全部可写物理盘（主盘排第一） |
 | `--hostname` | 主机名 | 全部 Linux | 不传时默认保留原系统主机名（合法则沿用，否则回退默认） |
 | `--timezone` | IANA 时区 | 全部 Linux | 不传时优先保留原系统时区，读不到再按公网 IP 查询，失败回退 `Asia/Tokyo` |
@@ -42,7 +42,15 @@ certutil -urlcache -f -split https://raw.githubusercontent.com/Tony-Yes/reinstal
 | `--fail2ban` | 开关 | 全部 Linux | 默认不安装；传参后安装并启用 `fail2ban`（自动适配 `--ssh-port` 与 `allowipv6 = auto`） |
 | `--cmd` | `"命令或脚本"` | 全部 Linux | 首次开机联网后自动执行一次并自清理 |
 
-> **注意**：Debian 使用 `--raid` 或 `--fs xfs|btrfs` 时不可加 `--ci`（走 netboot 安装器）；Ubuntu 使用 `--raid` 或 `--fs xfs|btrfs` 时不可加 `--installer`（走云镜像复制模式）。
+> **注意**：
+>
+> - Debian 使用 `--raid` 或 `--fs xfs|btrfs` 时不可加 `--ci`（走 netboot 安装器）
+> - Ubuntu / RHEL 系使用 `--installer` 时不支持新增参数（走云镜像模式）
+> - `--fs btrfs` 仅支持 Debian 11+（Debian 9/10 请用 `ext4` 或 `xfs`）
+> - Ubuntu 18.04 使用 `btrfs` 时不支持 `--swap`（内核 < 5.0）
+> - `--bbr` 不支持 CentOS 7（内核 3.10 < 4.9）
+> - fnOS、FygoOS 不支持 `--swap` 与 `--fail2ban`
+> - Gentoo 不支持 `--fail2ban`
 
 ### 使用示例
 

@@ -2676,7 +2676,9 @@ apply_fail2ban() {
     if [ -f "$os_dir/etc/alpine-release" ]; then
         chroot "$os_dir" apk add fail2ban || rc=1
     elif is_have_cmd_on_disk "$os_dir" apt-get; then
-        chroot_apt_install "$os_dir" fail2ban python3-systemd || chroot_apt_install "$os_dir" fail2ban || rc=1
+        chroot_apt_install "$os_dir" fail2ban python3-systemd ||
+            chroot_apt_install "$os_dir" fail2ban python-systemd ||
+            chroot_apt_install "$os_dir" fail2ban || rc=1
     elif is_have_cmd_on_disk "$os_dir" pacman; then
         chroot "$os_dir" pacman -S --noconfirm fail2ban || rc=1
     elif is_have_cmd_on_disk "$os_dir" dnf; then
@@ -2686,10 +2688,12 @@ apply_fail2ban() {
                 chroot "$os_dir" dnf install -y fail2ban; } ||
             rc=1
     elif is_have_cmd_on_disk "$os_dir" yum; then
-        chroot "$os_dir" yum install -y fail2ban ||
+        chroot "$os_dir" yum install -y fail2ban fail2ban-systemd ||
+            chroot "$os_dir" yum install -y fail2ban ||
             { { chroot "$os_dir" yum install -y epel-release ||
                 chroot "$os_dir" yum install -y 'oracle-epel-release-el*'; } &&
-                chroot "$os_dir" yum install -y fail2ban; } ||
+                { chroot "$os_dir" yum install -y fail2ban fail2ban-systemd ||
+                    chroot "$os_dir" yum install -y fail2ban; }; } ||
             rc=1
     elif is_have_cmd_on_disk "$os_dir" zypper; then
         chroot "$os_dir" zypper --non-interactive install fail2ban || rc=1
@@ -2716,7 +2720,13 @@ apply_fail2ban() {
         chroot "$os_dir" rc-update add syslog boot || true
         chroot "$os_dir" rc-update add fail2ban default || true
     else
-        printf '%s\n' '[sshd]' 'enabled = true' 'backend = systemd' "port = $port" \
+        local f2b_backend=auto f2b_py
+        f2b_py=$(head -n1 "$os_dir/usr/bin/fail2ban-server" 2>/dev/null | sed -n 's|^#!.*\(python[0-9.]*\).*|\1|p')
+        [ -n "$f2b_py" ] || f2b_py=python3
+        if chroot "$os_dir" "$f2b_py" -c 'import systemd.journal' >/dev/null 2>&1; then
+            f2b_backend=systemd
+        fi
+        printf '%s\n' '[sshd]' 'enabled = true' "backend = $f2b_backend" "port = $port" \
             >"$os_dir/etc/fail2ban/jail.d/reinstall-sshd.conf"
         chroot "$os_dir" systemctl enable fail2ban || true
     fi
