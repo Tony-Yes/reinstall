@@ -973,8 +973,131 @@ assert_cpu_supports_x86_64_v3() {
     fi
 }
 
+is_valid_ipv4() {
+    local IFS=. o1 o2 o3 o4
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    read -r o1 o2 o3 o4 <<<"$1"
+    [ "$o1" -le 255 ] && [ "$o2" -le 255 ] && [ "$o3" -le 255 ] && [ "$o4" -le 255 ] 2>/dev/null
+}
+
+is_public_ipv4() {
+    local ip=$1 IFS=. o1 o2 o3 o4
+    is_valid_ipv4 "$ip" || return 1
+    read -r o1 o2 o3 o4 <<<"$ip"
+    if [ "$o1" -eq 0 ] || [ "$o1" -eq 10 ] || [ "$o1" -eq 127 ] ||
+        { [ "$o1" -eq 100 ] && [ "$o2" -ge 64 ] && [ "$o2" -le 127 ]; } ||
+        { [ "$o1" -eq 169 ] && [ "$o2" -eq 254 ]; } ||
+        { [ "$o1" -eq 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ]; } ||
+        { [ "$o1" -eq 192 ] && [ "$o2" -eq 168 ]; } ||
+        [ "$o1" -ge 224 ]; then
+        return 1
+    fi
+    return 0
+}
+
+is_public_ipv6() {
+    local ip=${1,,}
+    [[ "$ip" == *:* && "$ip" =~ ^[0-9a-f:]+$ ]] || return 1
+    case "$ip" in
+    :: | ::1 | fe[89ab]* | fc* | fd* | ff* | ::ffff:*) return 1 ;;
+    esac
+    return 0
+}
+
+_web_ip_curl() {
+    command curl --insecure "$@"
+}
+
+detect_web_log_ips() {
+    [ "${_web_log_ips_detected:-0}" = 1 ] && return 0
+    _web_log_ips_detected=1
+    _web_log_ipv4=""
+    _web_log_ipv6=""
+    local _priv4="" _def4="" _def6="" _addr _u _c _devs _dev
+    if ! is_in_windows && is_have_cmd ip; then
+        _def4=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+        _devs="${_def4:+$_def4 }ALL"
+        for _dev in $_devs; do
+            if [ "$_dev" = ALL ]; then
+                _addr=$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' || true)
+            else
+                _addr=$(ip -4 -o addr show dev "$_dev" scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}' || true)
+            fi
+            for _c in $_addr; do
+                if is_public_ipv4 "$_c"; then
+                    _web_log_ipv4=$_c
+                    break 2
+                elif [ -z "$_priv4" ] && is_valid_ipv4 "$_c"; then
+                    _priv4=$_c
+                fi
+            done
+        done
+        _def6=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
+        _devs="${_def6:+$_def6 }ALL"
+        for _dev in $_devs; do
+            if [ "$_dev" = ALL ]; then
+                _addr=$(ip -6 -o addr show scope global 2>/dev/null | awk '!/deprecated|tentative/{sub(/\/.*/, "", $4); print $4}' || true)
+            else
+                _addr=$(ip -6 -o addr show dev "$_dev" scope global 2>/dev/null | awk '!/deprecated|tentative/{sub(/\/.*/, "", $4); print $4}' || true)
+            fi
+            for _c in $_addr; do
+                if is_public_ipv6 "$_c"; then
+                    _web_log_ipv6=$_c
+                    break 2
+                fi
+            done
+        done
+    fi
+    if [ -z "$_web_log_ipv4" ] && is_have_cmd curl; then
+        for _u in https://api.ip.sb/ip https://ifconfig.co/ip https://icanhazip.com; do
+            _c=$(_web_ip_curl -4 -fsS --connect-timeout 2 --max-time 3 "$_u" 2>/dev/null | tr -d '[:space:]' || true)
+            if is_public_ipv4 "$_c"; then
+                _web_log_ipv4=$_c
+                break
+            fi
+        done
+    fi
+    if [ -z "$_web_log_ipv4" ] && [ -z "$_web_log_ipv6" ] && is_have_cmd curl; then
+        for _u in https://api.ip.sb/ip https://ifconfig.co/ip https://icanhazip.com; do
+            _c=$(_web_ip_curl -6 -fsS --connect-timeout 2 --max-time 3 "$_u" 2>/dev/null | tr -d '[:space:]' || true)
+            if is_public_ipv6 "$_c"; then
+                _web_log_ipv6=$_c
+                break
+            fi
+        done
+    fi
+    if [ -z "$_web_log_ipv4" ] && [ -z "$_web_log_ipv6" ] && [ -n "$_priv4" ]; then
+        _web_log_ipv4=$_priv4
+    fi
+}
+
 get_http_log_url() {
-    echo "http://IP$([ "${web_port:-80}" = 80 ] || echo :$web_port)$web_path"
+    local host=${1:-}
+    if [ -z "$host" ]; then
+        detect_web_log_ips
+        if [ -n "$_web_log_ipv4" ]; then
+            host=$_web_log_ipv4
+        elif [ -n "$_web_log_ipv6" ]; then
+            host="[$_web_log_ipv6]"
+        else
+            host=IP
+        fi
+    fi
+    echo "http://${host}$([ "${web_port:-80}" = 80 ] || echo :$web_port)$web_path"
+}
+
+print_http_log_urls() {
+    detect_web_log_ips
+    if [ -n "$_web_log_ipv4" ] && [ -n "$_web_log_ipv6" ]; then
+        echo "WEB: $(get_http_log_url "$_web_log_ipv4") (During installation only)"
+        echo "WEB (IPv6): $(get_http_log_url "[$_web_log_ipv6]") (During installation only)"
+    elif [ -n "$_web_log_ipv4" ]; then
+        echo "WEB: $(get_http_log_url "$_web_log_ipv4") (During installation only)"
+    elif [ -n "$_web_log_ipv6" ]; then
+        echo "WEB: $(get_http_log_url "[$_web_log_ipv6]") (During installation only)"
+    else
+        echo "WEB: $(get_http_log_url IP) (During installation only)"
+    fi
 }
 
 # 判断语言字符是否合法，允许全名和缩写
@@ -7091,7 +7214,7 @@ elif [ "$distro" = fnos ]; then
         echo "Password: $password (During installation only)"
     fi
     echo "SSH Port: $ssh_port (During installation only)"
-    echo "WEB: $(get_http_log_url) (During installation only)"
+    print_http_log_urls
 
     echo
     show_fnos_tips
@@ -7105,7 +7228,7 @@ elif [ "$distro" = windows ]; then
     echo "Password: $password"
     echo "RDP Port: $rdp_port"
     echo "SSH Port: $ssh_port (During installation only)"
-    echo "WEB: $(get_http_log_url) (During installation only)"
+    print_http_log_urls
 
 elif [ "$distro" = dd ]; then
     echo "Username: $username (During installation only)"
@@ -7115,7 +7238,7 @@ elif [ "$distro" = dd ]; then
         echo "Password: $password (During installation only)"
     fi
     echo "SSH Port: $ssh_port (During installation only)"
-    echo "WEB: $(get_http_log_url) (During installation only)"
+    print_http_log_urls
 
     if [ -n "$cloud_data" ]; then
         echo "Cloud Data: $cloud_data"
@@ -7142,7 +7265,7 @@ else
     if [ -n "$mirror_custom" ]; then
         echo "Mirror: $cn_mirror"
     fi
-    echo "WEB: $(get_http_log_url) (During installation only)"
+    print_http_log_urls
 fi
 
 if is_in_windows; then
