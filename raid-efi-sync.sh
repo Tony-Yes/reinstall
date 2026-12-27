@@ -17,12 +17,32 @@ efi_src="${target_root%/}/${efi_rel#/}"
 [ -d "$efi_src" ] || { echo "raid-efi-sync.sh: missing $efi_src" >&2; exit 1; }
 
 primary_disk=${1##*/}
-mounted_esp=$(awk -v mp="$efi_src" '$2==mp && $1 ~ /^\/dev\// {print $1; exit}' /proc/mounts 2>/dev/null || true)
-[ -n "$mounted_esp" ] || mounted_esp=$(mount | awk -v mp="$efi_src" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
+mounted_esp=""
+if [ -r /proc/mounts ]; then
+    while read -r _mdev _mmp _mrest; do
+        case "$_mdev" in /dev/*) [ "$_mmp" = "$efi_src" ] && { mounted_esp=$_mdev; break; } ;; esac
+    done </proc/mounts
+fi
+if [ -z "$mounted_esp" ]; then
+    mounted_esp=$(mount | while read -r _mdev _mon _mmp _mrest; do
+        case "$_mdev" in /dev/*) [ "$_mmp" = "$efi_src" ] && { echo "$_mdev"; break; } ;; esac
+    done)
+fi
 if [ -z "$mounted_esp" ]; then
     echo "raid-efi-sync.sh: cannot determine primary ESP for $efi_src" >&2
     exit 1
 fi
+run_awk() {
+    if command -v awk >/dev/null 2>&1; then
+        awk "$@"
+    elif [ "$target_root" = "/target" ] && command -v in-target >/dev/null 2>&1; then
+        in-target --pass-stdout awk "$@"
+    elif [ "$target_root" != "/" ] && [ -d "$target_root/usr" ]; then
+        chroot "$target_root" awk "$@"
+    else
+        return 1
+    fi
+}
 run_target_cmd() {
     _rtc_cmd=$1
     shift
@@ -66,13 +86,13 @@ find_esp_part() {
     _fep_d=$1
     _fep_p=""
     _fep_p=$(run_target_cmd lsblk -rno NAME,PARTTYPE "/dev/$_fep_d" 2>/dev/null |
-        awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')
+        run_awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print $1; exit}')
     if [ -n "$_fep_p" ] && [ -b "/dev/$_fep_p" ]; then
         echo "/dev/$_fep_p"
         return 0
     fi
     _fep_p=$(run_target_cmd sfdisk -d "/dev/$_fep_d" 2>/dev/null |
-        awk -F'[: ,=]+' 'tolower($0) ~ /type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b/ {print $1; exit}')
+        run_awk -F'[: ,=]+' 'tolower($0) ~ /type=c12a7328-f81f-11d2-ba4b-00a0c93ec93b/ {print $1; exit}')
     if [ -n "$_fep_p" ] && [ -b "$_fep_p" ]; then
         echo "$_fep_p"
         return 0
@@ -156,7 +176,7 @@ detect_efi_loader() {
 loader=$(detect_efi_loader || true)
 primary_bootnum=""
 if run_efibootmgr >/dev/null 2>&1; then
-    primary_bootnum=$(run_efibootmgr | awk -v lbl="$label_prefix" '
+    primary_bootnum=$(run_efibootmgr | run_awk -v lbl="$label_prefix" '
         /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]/ {
             name=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
             l=tolower(lbl); n=tolower(name)
@@ -220,7 +240,7 @@ for sec in $all_disks; do
     if [ -n "$loader" ] && run_efibootmgr >/dev/null 2>&1; then
         sec_label="${label_prefix}-${sec_disk}"
         part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
-        for old_num in $(run_efibootmgr | awk -v lbl="$sec_label" '
+        for old_num in $(run_efibootmgr | run_awk -v lbl="$sec_label" '
             /^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]/ {
                 name=$0; sub(/^Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]\*?[[:space:]]+/, "", name); sub(/\t.*/, "", name)
                 if (tolower(name) == tolower(lbl)) print substr($1, 5, 4)
@@ -239,9 +259,9 @@ done
 rmdir "$mnt_tmp" 2>/dev/null || true
 
 if [ -n "$primary_bootnum" ] && run_efibootmgr >/dev/null 2>&1; then
-    cur_order=$(run_efibootmgr | awk -F': ' '/^BootOrder:/{print $2; exit}' | tr -d ' \r')
+    cur_order=$(run_efibootmgr | run_awk -F': ' '/^BootOrder:/{print $2; exit}' | tr -d ' \r')
     if [ -n "$cur_order" ]; then
-        rest=$(echo "$cur_order" | tr ',' '\n' | grep -vi "^${primary_bootnum}$" | awk 'NF{s=(s?s","$1:$1)}END{print s}')
+        rest=$(echo "$cur_order" | tr ',' '\n' | grep -vi "^${primary_bootnum}$" | run_awk 'NF{s=(s?s","$1:$1)}END{print s}')
         [ -n "$rest" ] && new_order="${primary_bootnum},${rest}" || new_order="$primary_bootnum"
         run_efibootmgr -o "$new_order" >/dev/null 2>&1 || true
     fi

@@ -680,6 +680,9 @@ clear_previous() {
     rc-service -q --ifexists --ifstarted nix-daemon stop
     swapoff -a
     umount_all
+    if [ -s /tmp/raid-disks-resolved ] && is_have_cmd mdadm; then
+        stop_target_md_arrays "$(cat /tmp/raid-disks-resolved)" 0 || true
+    fi
 
     # 以下情况 umount -R /1 会提示 busy
     # mount /file1 /1
@@ -1768,7 +1771,7 @@ install_alpine() {
     KERNELOPTS="$(get_ttys console=)"
     export KERNELOPTS
     export BOOTLOADER="grub"
-    if is_use_raid; then
+    if is_use_raid && grep -q 'getopts.*b:' "$(which setup-disk)" 2>/dev/null; then
         setup-disk -m sys -k $kernel_flavor -b "/dev/$(get_raid_disks | awk '{print $1}')" /os
     else
         setup-disk -m sys -k $kernel_flavor /os
@@ -1922,6 +1925,10 @@ install_alpine() {
     fi
 
     # efi grub 添加 fwsetup 条目
+    if is_efi && is_use_raid && [ ! -d /os/boot/efi/EFI/alpine ]; then
+        chroot /os grub-install --efi-directory=/boot/efi --bootloader-id=alpine --removable ||
+            chroot /os grub-install --efi-directory=/boot/efi --bootloader-id=alpine
+    fi
     chroot /os update-grub
     if is_efi && is_use_raid; then
         chroot /os apk add lsblk blkid
@@ -2187,7 +2194,18 @@ system.activationScripts.reinstallSyncEsp.text = ''
     fi
 
     if [ -n "$user_swap" ] && [ "$user_swap" -gt 0 ] 2>/dev/null; then
-        nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $user_swap; } ];"
+        local _nix_avail_kb _nix_avail_mb
+        _nix_avail_kb=$(df -Pk /os 2>/dev/null | awk 'NR==2{print $4}')
+        if [ -n "$_nix_avail_kb" ] && [ "$_nix_avail_kb" -ge 0 ] 2>/dev/null; then
+            _nix_avail_mb=$((_nix_avail_kb / 1024))
+            if [ "$_nix_avail_mb" -lt $((user_swap + 512)) ]; then
+                echo "[WARN] Insufficient free space (${_nix_avail_mb}M) for ${user_swap}M NixOS swapfile; skipping swap."
+            else
+                nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $user_swap; } ];"
+            fi
+        else
+            nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $user_swap; } ];"
+        fi
     elif [ -e /os/swapfile ] && $keep_swap; then
         nix_swap="swapDevices = [ { device = \"/swapfile\"; size = $swap_size; } ];"
     fi
@@ -2241,8 +2259,8 @@ systemd.services.reinstall-user-cmd = {
   script = ''
     export PATH="/run/current-system/sw/bin:$PATH"
     mkdir -p /var/lib /var/log
-    bash /etc/nixos/reinstall-user-cmd.sh >>/var/log/reinstall-user-cmd.log 2>&1
-    rc=$?
+    rc=0
+    bash /etc/nixos/reinstall-user-cmd.sh >>/var/log/reinstall-user-cmd.log 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then
       touch /var/lib/reinstall-user-cmd.done
       rm -f /etc/nixos/reinstall-user-cmd.sh /var/lib/reinstall-user-cmd.tries
@@ -2709,11 +2727,11 @@ apply_persistent_swap() {
                 chmod 0600 "$swapfile" && mkswap "$swapfile" >/dev/null && swap_ok=1
         fi
     fi
-    if [ "$swap_ok" = 1 ] && [ "$target_fs" = btrfs ]; then
+    if [ "$swap_ok" = 1 ]; then
         if swapon "$swapfile" 2>/dev/null; then
             swapoff "$swapfile" 2>/dev/null || true
         else
-            echo "[WARN] Btrfs swapon verification failed; skipping swap."
+            echo "[WARN] swapon verification failed; skipping swap."
             swap_ok=0
         fi
     fi
@@ -3674,6 +3692,8 @@ resolve_raid_disks_from_map() {
         case "$c_name" in
         loop* | sr* | nbd* | md* | dm-* | ram* | zram*) continue ;;
         esac
+        [ "$(cat "$cand/removable" 2>/dev/null || echo 0)" = 0 ] || continue
+        [ "$(cat "$cand/ro" 2>/dev/null || echo 1)" = 0 ] || continue
         [ "$(cat "$cand/size" 2>/dev/null || echo 0)" -gt 0 ] 2>/dev/null || continue
         c_sz=$(( $(cat "$cand/size" 2>/dev/null || echo 0) * 512 ))
         c_wwn="" c_serial="" c_pt="" uprop=""
@@ -3753,6 +3773,17 @@ resolve_raid_disks_from_map() {
         fi
         if [ -z "$matched_tier" ] && [ -z "$raid_disks" ] &&
             [ -z "$wwn" ] && [ -z "$serial" ] && [ -z "$ptuuid" ]; then
+            local sz_cands=0 sz_map=0 m_orig m_sz m_rest
+            while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
+                [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" = "$sz" ] && sz_cands=$((sz_cands + 1))
+            done <"$cands_file"
+            while IFS='|' read -r m_orig m_sz m_rest; do
+                [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$m_sz" = "$sz" ] && sz_map=$((sz_map + 1))
+            done <"$map_file"
+            if [ "$sz_cands" -ne "$sz_map" ]; then
+                rm -f "$cands_file"
+                error_and_exit "Refusing name fallback for RAID disk '$orig' (same-size count mismatch: $sz_cands vs $sz_map)."
+            fi
             matches=0; match_name=""
             while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
                 [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
@@ -3778,6 +3809,18 @@ get_raid_disks() {
         printf '%s\n' "$raid_disk_list"
         return 0
     fi
+    if [ -s /tmp/raid-disks-resolved ]; then
+        local _saved _all_ok=1 _sd
+        _saved=$(cat /tmp/raid-disks-resolved)
+        for _sd in $_saved; do
+            [ -e "/sys/block/$_sd" ] || _all_ok=0
+        done
+        if [ -n "$_saved" ] && [ "$_all_ok" = 1 ]; then
+            raid_disk_list=$_saved
+            printf '%s\n' "$raid_disk_list"
+            return 0
+        fi
+    fi
     local min_disks=2 d name list="" count=0
     case "$raid" in
     0 | 1) min_disks=2 ;;
@@ -3789,6 +3832,7 @@ get_raid_disks() {
     [ -s /configs/raid_disks.map ] || error_and_exit "Missing or empty /configs/raid_disks.map; refusing to guess RAID disks."
     list=$(resolve_raid_disks_from_map /configs/raid_disks.map)
     count=$(printf '%s\n' "$list" | wc -w)
+    printf '%s\n' "$list" >/tmp/raid-disks-resolved
 
     if [ "$count" -lt "$min_disks" ]; then
         error_and_exit "RAID $raid requires at least $min_disks disks, found $count."
@@ -3900,18 +3944,38 @@ format_fs() {
     local fstype=$1
     local dev=$2
     local ext4_opts=$3
+    local old_ubuntu=0
+    case "${distro:-}:${releasever:-}" in
+    ubuntu:18.04 | ubuntu:20.04 | ubuntu:22.04) old_ubuntu=1 ;;
+    esac
 
     case "$fstype" in
     ext4)
-        mkfs.ext4 -F $ext4_opts "$dev"
+        if [ "$old_ubuntu" = 1 ]; then
+            mkfs.ext4 -F -O '^orphan_file,^metadata_csum_seed' $ext4_opts "$dev" 2>/dev/null ||
+                mkfs.ext4 -F $ext4_opts "$dev"
+        else
+            mkfs.ext4 -F $ext4_opts "$dev"
+        fi
         ;;
     xfs)
         apk add xfsprogs
-        mkfs.xfs -f "$dev"
+        if [ "$old_ubuntu" = 1 ]; then
+            mkfs.xfs -f -m bigtime=0,inobtcount=0,nrext64=0 "$dev" 2>/dev/null ||
+                mkfs.xfs -f -m bigtime=0,inobtcount=0 "$dev" 2>/dev/null ||
+                mkfs.xfs -f "$dev"
+        else
+            mkfs.xfs -f "$dev"
+        fi
         ;;
     btrfs)
         apk add btrfs-progs
-        mkfs.btrfs -f "$dev"
+        if [ "$old_ubuntu" = 1 ]; then
+            mkfs.btrfs -f -O '^block-group-tree' "$dev" 2>/dev/null ||
+                mkfs.btrfs -f "$dev"
+        else
+            mkfs.btrfs -f "$dev"
+        fi
         ;;
     *)
         error_and_exit "Unsupported filesystem: $fstype"
@@ -4052,7 +4116,15 @@ setup_md_raid() {
         mdadm --assemble /dev/md1 $root_parts
         info "MD LBS after compat fix: md0=$(cat /sys/block/md0/md/logical_block_size 2>/dev/null || echo n/a) md1=$(cat /sys/block/md1/md/logical_block_size 2>/dev/null || echo n/a)"
     fi
-    mkfs.ext4 -F $ext4_opts /dev/md0
+    case "${distro:-}:${releasever:-}" in
+    ubuntu:18.04 | ubuntu:20.04 | ubuntu:22.04)
+        mkfs.ext4 -F -O '^orphan_file,^metadata_csum_seed' $ext4_opts /dev/md0 2>/dev/null ||
+            mkfs.ext4 -F $ext4_opts /dev/md0
+        ;;
+    *)
+        mkfs.ext4 -F $ext4_opts /dev/md0
+        ;;
+    esac
     format_fs "$root_fs" /dev/md1 "$ext4_opts"
 
     dev_boot=/dev/md0
@@ -4071,7 +4143,7 @@ sync_raid_efi_trans() {
     local efi_src="${os_dir%/}/${efi_rel#/}" mnt_tmp=/tmp/raid-efi-sync-mnt
     disks=$(get_raid_disks)
     primary=${disks%% *}
-    [ -d "$efi_src" ] || return 0
+    [ -d "$efi_src" ] || error_and_exit "Missing EFI source directory: $efi_src"
 
     apk add lsblk dosfstools efibootmgr
     if [ -f "$efi_src/EFI/$label_prefix/grubx64.efi" ] && [ ! -f "$efi_src/EFI/BOOT/BOOTX64.EFI" ]; then
@@ -4119,9 +4191,11 @@ sync_raid_efi_trans() {
         }')
     info "Sync RAID EFI ($label_prefix): primary=$primary loader=${loader:-none} primary_bootnum=${primary_bootnum:-none}"
 
+    local sec_total=0 sec_files_ok=0 sec_nvram_fail=0
     mkdir -p "$mnt_tmp"
     for sec in $disks; do
         [ "$sec" = "$primary" ] && continue
+        sec_total=$((sec_total + 1))
         esp_dev=$(lsblk -rno NAME,PARTTYPE "/dev/$sec" 2>/dev/null |
             awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b"{print "/dev/"$1; exit}')
         if [ -z "$esp_dev" ] || [ ! -b "$esp_dev" ]; then
@@ -4167,6 +4241,7 @@ sync_raid_efi_trans() {
             echo "warn: secondary EFI sync incomplete on /dev/$sec ($esp_dev); skipping efibootmgr"
             continue
         fi
+        sec_files_ok=$((sec_files_ok + 1))
         if [ -n "$loader" ]; then
             part_num=$(echo "$esp_dev" | grep -Eo '[0-9]+$' || echo 1)
             for old_num in $(efibootmgr 2>/dev/null | awk -v lbl="${label_prefix}-${sec}" '
@@ -4176,10 +4251,20 @@ sync_raid_efi_trans() {
                 }'); do
                 efibootmgr -b "$old_num" -B >/dev/null 2>&1 || true
             done
-            efibootmgr -c -d "/dev/$sec" -p "$part_num" -L "${label_prefix}-${sec}" -l "$loader" || echo "warn: efibootmgr -c failed on /dev/$sec ($esp_dev)"
+            if ! efibootmgr -c -d "/dev/$sec" -p "$part_num" -L "${label_prefix}-${sec}" -l "$loader"; then
+                echo "warn: efibootmgr -c failed on /dev/$sec ($esp_dev)"
+                sec_nvram_fail=$((sec_nvram_fail + 1))
+            fi
         fi
     done
     rmdir "$mnt_tmp" 2>/dev/null || true
+
+    if [ "$sec_total" -gt 0 ] && [ "$sec_files_ok" -lt "$sec_total" ]; then
+        error_and_exit "Secondary EFI file sync succeeded on $sec_files_ok/$sec_total disk(s); UEFI redundancy is incomplete."
+    fi
+    if [ "$sec_nvram_fail" -gt 0 ]; then
+        echo "warn: NVRAM entry registration failed on $sec_nvram_fail/$sec_total secondary disk(s)."
+    fi
 
     if [ -n "$primary_bootnum" ]; then
         cur_order=$(efibootmgr 2>/dev/null | awk -F': ' '/^BootOrder:/{print $2; exit}' | tr -d ' \r')

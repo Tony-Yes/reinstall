@@ -3302,9 +3302,15 @@ foreach (\$d in \$disks) {
 }
 
 write_windows_raid_disks_map() {
-    local map_file=$1 info
+    local map_file=$1 info _wn _wsz _www _wser _wpt
     info=$(get_windows_raid_disks_info) || return 1
     [ -n "$info" ] || return 1
+    while IFS='|' read -r _wn _wsz _www _wser _wpt; do
+        [ -n "$_wn" ] || continue
+        if [ -z "$_www" ] && [ -z "$_wser" ] && [ -z "$_wpt" ]; then
+            error_and_exit "Windows RAID disk $_wn has no WWN/Serial/GPT GUID; initialize it as GPT in Disk Management before installing RAID."
+        fi
+    done <<<"$info"
     printf '%s\n' "$info" >"$map_file"
 }
 
@@ -4767,25 +4773,29 @@ EOF
         # <=256M 极限优化
         find_main_disk
         extra_drivers=
-        for driver in $(get_disk_drivers $xda); do
-            echo "using driver: $driver"
-            case $driver in
-            nvme)
-                extra_drivers+=" nvme nvme-core"
-                # debian 13+ / kali 有 nvme-auth 模块
-                # 添加后才能识别 nvme 硬盘
-                if grep -q nvme-auth lib/modules/$kver/modules.order; then
-                    extra_drivers+=" nvme-auth"
-                fi
-                ;;
-            # xen 的横杠特别不同
-            xen_blkfront) extra_drivers+=" xen-blkfront" ;;
-            xen_scsifront) extra_drivers+=" xen-scsifront" ;;
-            virtio_blk | virtio_scsi | hv_storvsc | vmw_pvscsi) extra_drivers+=" $driver" ;;
-            pata_legacy) sed -i '/^pata-modules/d' $net_retriever ;; # 属于 pata-modules
-            ata_piix) sed -i '/^sata-modules/d' $net_retriever ;;    # 属于 sata-modules
-            ata_generic) ;;                                          # 属于 ata-modules，不用处理，因为我们设置强制安装了 ata-modules
-            esac
+        _drv_disks="$xda"
+        [ -n "$raid" ] && _drv_disks=$(get_selected_raid_disks)
+        for _dd in $_drv_disks; do
+            for driver in $(get_disk_drivers "$_dd"); do
+                echo "using driver ($_dd): $driver"
+                case $driver in
+                nvme)
+                    extra_drivers+=" nvme nvme-core"
+                    # debian 13+ / kali 有 nvme-auth 模块
+                    # 添加后才能识别 nvme 硬盘
+                    if grep -q nvme-auth lib/modules/$kver/modules.order; then
+                        extra_drivers+=" nvme-auth"
+                    fi
+                    ;;
+                # xen 的横杠特别不同
+                xen_blkfront) extra_drivers+=" xen-blkfront" ;;
+                xen_scsifront) extra_drivers+=" xen-scsifront" ;;
+                virtio_blk | virtio_scsi | hv_storvsc | vmw_pvscsi) extra_drivers+=" $driver" ;;
+                pata_legacy) sed -i '/^pata-modules/d' $net_retriever ;; # 属于 pata-modules
+                ata_piix) sed -i '/^sata-modules/d' $net_retriever ;;    # 属于 sata-modules
+                ata_generic) ;;                                          # 属于 ata-modules，不用处理，因为我们设置强制安装了 ata-modules
+                esac
+            done
         done
 
         # extra drivers
@@ -6461,6 +6471,12 @@ validate_raid_fs_opts() {
                 if [ "$_win_cnt" -lt "$min_disks" ]; then
                     error_and_exit "RAID $raid requires at least $min_disks eligible disks, found $_win_cnt."
                 fi
+                while IFS='|' read -r _wn _wsz _www _wser _wpt; do
+                    [ -n "$_wn" ] || continue
+                    if [ -z "$_www" ] && [ -z "$_wser" ] && [ -z "$_wpt" ]; then
+                        error_and_exit "Windows RAID disk $_wn has no WWN/Serial/GPT GUID; initialize it as GPT in Disk Management before installing RAID."
+                    fi
+                done <<<"$_win_info"
             fi
         else
             local found_disks=0 d min_sec

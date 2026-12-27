@@ -17,8 +17,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: |
-          bash -n reinstall.sh trans.sh get-xda.sh raid-clean.sh raid-efi-sync.sh
-          sh -n raid-clean.sh raid-efi-sync.sh
+          for f in reinstall.sh trans.sh get-xda.sh raid-clean.sh raid-efi-sync.sh; do bash -n "$f"; done
+          for f in raid-clean.sh raid-efi-sync.sh; do sh -n "$f"; done
           sudo bash reinstall.sh --debug --username x --password x debian 13 --fs btrfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
           sudo bash reinstall.sh --debug --username x --password x ubuntu 24.04 --fs xfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
           sudo bash reinstall.sh --debug --username x --password x alpine --fs btrfs --bbr --swap 512 --fail2ban --timezone Asia/Shanghai --cmd "echo ok"
