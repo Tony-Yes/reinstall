@@ -2575,6 +2575,9 @@ Continue with DD?
     if is_use_cloud_image && [ "$step" = finalos ]; then
         # shellcheck disable=SC2154
         test_url $finalos_img 'qemu qemu.gzip qemu.xz qemu.zstd raw.xz' finalos_img_type
+        if [ "${finalos_img_type%%.*}" = raw ] && { [ -n "$raid" ] || [ "${root_fs:-ext4}" != ext4 ]; }; then
+            error_and_exit "--raid and --fs xfs|btrfs are not supported with raw cloud images ($finalos_img); use a qcow2 image."
+        fi
     fi
 }
 
@@ -3012,28 +3015,62 @@ is_need_boot_vmlinuz() {
     ! { is_netboot_xyz && is_efi; }
 }
 
+get_current_boot_disks() {
+    local _src="" _disks="" _mp
+    if ! is_in_windows && ! is_in_liveos; then
+        for _mp in /boot /; do
+            _src=$(mount | awk -v mp="$_mp" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
+            if [ -n "$_src" ]; then
+                if command -v lsblk >/dev/null 2>&1; then
+                    _disks=$(lsblk -rn --inverse "$_src" 2>/dev/null | grep -w disk | awk '{print $1}' | sort -u)
+                fi
+                [ -n "$_disks" ] && break
+            fi
+        done
+    fi
+    if [ -n "$_disks" ]; then
+        printf '%s\n' "$_disks"
+    elif [ -n "$xda" ]; then
+        printf '%s\n' "$xda"
+    fi
+}
+
 get_local_bootloader_type() {
     if [ -z "$_bootloader_type" ]; then
-        find_main_disk
+        local _boot_disks _bd
+        _boot_disks=$(get_current_boot_disks)
+        if [ -z "$_boot_disks" ]; then
+            find_main_disk
+            _boot_disks=$xda
+        fi
 
         # 各发行版不一定自带 strings hexdump xxd od 命令
 
         # 先装 limine 后装 grub，mbr 前部分依然有 LIMINE 标记
         # 因此改成判断 mbr 尾部
         # debian/ubuntu 的 GRUB 标记在偏移 384/392，rhel 系在 378，所以尾部范围要足够大
-        if { is_have_cmd grub-mkconfig || is_have_cmd grub2-mkconfig; } &&
-            head -c 446 /dev/$xda | tail -c 128 | grep -a -Fq GRUB; then
-            _bootloader_type="grub"
-
-        elif is_have_cmd limine &&
-            head -c 446 /dev/$xda | grep -a -Fq LIMINE; then
-            _bootloader_type="limine"
-
-        elif is_have_cmd extlinux || is_have_cmd syslinux; then
-            _bootloader_type="extlinux"
-
-        else
-            error_and_exit "Unknown bootloader type."
+        if is_have_cmd grub-mkconfig || is_have_cmd grub2-mkconfig; then
+            for _bd in $_boot_disks; do
+                if head -c 446 "/dev/$_bd" 2>/dev/null | tail -c 128 | grep -a -Fq GRUB; then
+                    _bootloader_type="grub"
+                    break
+                fi
+            done
+        fi
+        if [ -z "$_bootloader_type" ] && is_have_cmd limine; then
+            for _bd in $_boot_disks; do
+                if head -c 446 "/dev/$_bd" 2>/dev/null | grep -a -Fq LIMINE; then
+                    _bootloader_type="limine"
+                    break
+                fi
+            done
+        fi
+        if [ -z "$_bootloader_type" ]; then
+            if is_have_cmd extlinux || is_have_cmd syslinux; then
+                _bootloader_type="extlinux"
+            else
+                error_and_exit "Unknown bootloader type."
+            fi
         fi
     fi
     echo "$_bootloader_type"
@@ -3398,6 +3435,9 @@ get_all_disks() {
 
 is_use_kexec() {
     if is_in_windows; then
+        return 1
+    fi
+    if is_netboot_xyz && is_efi; then
         return 1
     fi
 
@@ -5593,7 +5633,7 @@ remove_exist_reinstall_entry_by_mark() {
 remove_exist_reinstall() {
     info "remove exist reinstall"
 
-    rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware
+    rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware /reinstall-initrd-combined
     rm -f /boot/reinstall-vmlinuz /boot/reinstall-initrd /boot/reinstall-firmware
     rm -f /boot/limine/reinstall-vmlinuz /boot/limine/reinstall-initrd
     rm -f /limine/reinstall-vmlinuz /limine/reinstall-initrd
@@ -6810,9 +6850,16 @@ if is_need_boot_vmlinuz; then
         install_pkg kexec
 
         set -- -l "$vmlinuz"
-        for initrd in $initrds; do
-            set -- "$@" --initrd "$initrd"
-        done
+        if [ -n "$initrds" ]; then
+            _initrd_cnt=$(printf '%s\n' $initrds | wc -l)
+            if [ "$_initrd_cnt" -gt 1 ]; then
+                # kexec only honors the last --initrd flag; concatenate cpio archives instead
+                cat $initrds >/reinstall-initrd-combined
+                set -- "$@" --initrd /reinstall-initrd-combined
+            else
+                set -- "$@" --initrd "$initrds"
+            fi
+        fi
         if [ -n "$cmdline" ]; then
             set -- "$@" --command-line "$cmdline"
         fi
@@ -6952,11 +6999,11 @@ EOF
             root_dir_of_boot_part=$(get_root_of_mount_point_for_path "$target_cfg")
             info "copying files to $root_dir_of_boot_part"
             cp_boot_files_to_dir "$root_dir_of_boot_part"
-            rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware
+            rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware /reinstall-initrd-combined
         elif [ -n "$efi_copy_dir" ]; then
             info "copying files to $efi_copy_dir"
             cp_boot_files_to_dir "$efi_copy_dir"
-            rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware
+            rm -f /reinstall-vmlinuz /reinstall-initrd /reinstall-firmware /reinstall-initrd-combined
         fi
 
         # 设置重启引导项

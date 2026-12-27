@@ -681,7 +681,7 @@ clear_previous() {
     swapoff -a
     umount_all
     if [ -s /tmp/raid-disks-resolved ] && is_have_cmd mdadm; then
-        stop_target_md_arrays "$(cat /tmp/raid-disks-resolved)" 0 || true
+        stop_target_md_arrays "$(cut -d'|' -f1 /tmp/raid-disks-resolved | tr '\n' ' ')" 0 || true
     fi
 
     # 以下情况 umount -R /1 会提示 busy
@@ -2659,6 +2659,7 @@ apply_timezone() {
         if chroot "$os_dir" systemd-firstboot --help | grep -wq '\--force'; then
             chroot "$os_dir" systemd-firstboot --timezone="$tz" --force
         else
+            rm -f "$os_dir/etc/localtime"
             chroot "$os_dir" systemd-firstboot --timezone="$tz"
         fi
         if [ -f "$os_dir/etc/timezone" ]; then
@@ -3809,18 +3810,6 @@ get_raid_disks() {
         printf '%s\n' "$raid_disk_list"
         return 0
     fi
-    if [ -s /tmp/raid-disks-resolved ]; then
-        local _saved _all_ok=1 _sd
-        _saved=$(cat /tmp/raid-disks-resolved)
-        for _sd in $_saved; do
-            [ -e "/sys/block/$_sd" ] || _all_ok=0
-        done
-        if [ -n "$_saved" ] && [ "$_all_ok" = 1 ]; then
-            raid_disk_list=$_saved
-            printf '%s\n' "$raid_disk_list"
-            return 0
-        fi
-    fi
     local min_disks=2 d name list="" count=0
     case "$raid" in
     0 | 1) min_disks=2 ;;
@@ -3829,14 +3818,81 @@ get_raid_disks() {
     *) error_and_exit "Invalid raid level: $raid" ;;
     esac
 
+    if [ -s /tmp/raid-disks-resolved ]; then
+        local _all_ok=1 _c_cnt=0 _c_seen="" _c_n _c_sz _c_wwn _c_ser _cur_sz _cur_wwn _cur_ser _uprop _f
+        while IFS='|' read -r _c_n _c_sz _c_wwn _c_ser || [ -n "$_c_n" ]; do
+            [ -n "$_c_n" ] || continue
+            case " $_c_seen " in *" $_c_n "*) _all_ok=0; break ;; esac
+            [ -b "/dev/$_c_n" ] || { _all_ok=0; break; }
+            [ "$(cat "/sys/block/$_c_n/ro" 2>/dev/null || echo 1)" = 0 ] || { _all_ok=0; break; }
+            _cur_sz=$(( $(cat "/sys/block/$_c_n/size" 2>/dev/null || echo 0) * 512 ))
+            [ "$_c_sz" -gt 0 ] 2>/dev/null && [ "$_cur_sz" = "$_c_sz" ] || { _all_ok=0; break; }
+            _cur_wwn="" _cur_ser="" _uprop=""
+            is_have_cmd udevadm && _uprop=$(udevadm info --query=property --name="/dev/$_c_n" 2>/dev/null || true)
+            if [ -n "$_c_wwn" ]; then
+                for _f in "/sys/block/$_c_n/wwid" "/sys/block/$_c_n/device/wwid" "/sys/block/$_c_n/device/nguid" "/sys/block/$_c_n/device/eui"; do
+                    [ -z "$_cur_wwn" ] && [ -r "$_f" ] && _cur_wwn=$(head -n1 "$_f" 2>/dev/null | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//' || true)
+                done
+                if [ -z "$_cur_wwn" ] && [ -n "$_uprop" ]; then
+                    _cur_wwn=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_WWN_WITH_EXTENSION=/{print $2; exit}' | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
+                    [ -z "$_cur_wwn" ] && _cur_wwn=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_WWN=/{print $2; exit}' | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
+                fi
+                [ -z "$_cur_wwn" ] && is_have_cmd lsblk && _cur_wwn=$(lsblk -dno WWN "/dev/$_c_n" 2>/dev/null | head -n1 | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//' || true)
+                [ "$_cur_wwn" = "$_c_wwn" ] || { _all_ok=0; break; }
+            fi
+            if [ -n "$_c_ser" ]; then
+                for _f in "/sys/block/$_c_n/serial" "/sys/block/$_c_n/device/serial"; do
+                    [ -z "$_cur_ser" ] && [ -r "$_f" ] && _cur_ser=$(head -n1 "$_f" 2>/dev/null | tr -d '| \r' || true)
+                done
+                [ -z "$_cur_ser" ] && [ -r "/sys/block/$_c_n/device/vpd_pg80" ] && _cur_ser=$(dd if="/sys/block/$_c_n/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd '[:alnum:]_.-' || true)
+                if [ -z "$_cur_ser" ] && [ -n "$_uprop" ]; then
+                    _cur_ser=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_SCSI_SERIAL=/{print $2; exit}' | tr -d '| \r')
+                    [ -z "$_cur_ser" ] && _cur_ser=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_SERIAL_SHORT=/{print $2; exit}' | tr -d '| \r')
+                fi
+                [ -z "$_cur_ser" ] && is_have_cmd lsblk && _cur_ser=$(lsblk -dno SERIAL "/dev/$_c_n" 2>/dev/null | head -n1 | tr -d '| \r' || true)
+                [ "$_cur_ser" = "$_c_ser" ] || { _all_ok=0; break; }
+            fi
+            _c_seen="$_c_seen $_c_n"
+            _c_cnt=$((_c_cnt + 1))
+        done </tmp/raid-disks-resolved
+        if [ "$_all_ok" = 1 ] && [ "$_c_cnt" -ge "$min_disks" ]; then
+            raid_disk_list=$(printf '%s\n' "$_c_seen" | sed 's/^ //')
+            printf '%s\n' "$raid_disk_list"
+            return 0
+        fi
+        rm -f /tmp/raid-disks-resolved
+    fi
+
     [ -s /configs/raid_disks.map ] || error_and_exit "Missing or empty /configs/raid_disks.map; refusing to guess RAID disks."
     list=$(resolve_raid_disks_from_map /configs/raid_disks.map)
     count=$(printf '%s\n' "$list" | wc -w)
-    printf '%s\n' "$list" >/tmp/raid-disks-resolved
-
     if [ "$count" -lt "$min_disks" ]; then
         error_and_exit "RAID $raid requires at least $min_disks disks, found $count."
     fi
+    : >/tmp/raid-disks-resolved
+    for d in $list; do
+        local _wsz _www="" _wser="" _uprop="" _f
+        _wsz=$(( $(cat "/sys/block/$d/size" 2>/dev/null || echo 0) * 512 ))
+        is_have_cmd udevadm && _uprop=$(udevadm info --query=property --name="/dev/$d" 2>/dev/null || true)
+        for _f in "/sys/block/$d/wwid" "/sys/block/$d/device/wwid" "/sys/block/$d/device/nguid" "/sys/block/$d/device/eui"; do
+            [ -z "$_www" ] && [ -r "$_f" ] && _www=$(head -n1 "$_f" 2>/dev/null | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//' || true)
+        done
+        if [ -z "$_www" ] && [ -n "$_uprop" ]; then
+            _www=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_WWN_WITH_EXTENSION=/{print $2; exit}' | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
+            [ -z "$_www" ] && _www=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_WWN=/{print $2; exit}' | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//')
+        fi
+        [ -z "$_www" ] && is_have_cmd lsblk && _www=$(lsblk -dno WWN "/dev/$d" 2>/dev/null | head -n1 | tr 'A-F' 'a-f' | tr -d '| \r:-' | sed -E 's/^(0x|naa\.|eui\.)//' || true)
+        for _f in "/sys/block/$d/serial" "/sys/block/$d/device/serial"; do
+            [ -z "$_wser" ] && [ -r "$_f" ] && _wser=$(head -n1 "$_f" 2>/dev/null | tr -d '| \r' || true)
+        done
+        [ -z "$_wser" ] && [ -r "/sys/block/$d/device/vpd_pg80" ] && _wser=$(dd if="/sys/block/$d/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd '[:alnum:]_.-' || true)
+        if [ -z "$_wser" ] && [ -n "$_uprop" ]; then
+            _wser=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_SCSI_SERIAL=/{print $2; exit}' | tr -d '| \r')
+            [ -z "$_wser" ] && _wser=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_SERIAL_SHORT=/{print $2; exit}' | tr -d '| \r')
+        fi
+        [ -z "$_wser" ] && is_have_cmd lsblk && _wser=$(lsblk -dno SERIAL "/dev/$d" 2>/dev/null | head -n1 | tr -d '| \r' || true)
+        printf '%s|%s|%s|%s\n' "$d" "$_wsz" "$_www" "$_wser" >>/tmp/raid-disks-resolved
+    done
     echo "$list" | sed 's/^ //'
 }
 
@@ -3961,7 +4017,7 @@ format_fs() {
     xfs)
         apk add xfsprogs
         if [ "$old_ubuntu" = 1 ]; then
-            mkfs.xfs -f -m bigtime=0,inobtcount=0,nrext64=0 "$dev" 2>/dev/null ||
+            mkfs.xfs -f -m bigtime=0,inobtcount=0 -i nrext64=0 "$dev" 2>/dev/null ||
                 mkfs.xfs -f -m bigtime=0,inobtcount=0 "$dev" 2>/dev/null ||
                 mkfs.xfs -f "$dev"
         else
@@ -4116,15 +4172,7 @@ setup_md_raid() {
         mdadm --assemble /dev/md1 $root_parts
         info "MD LBS after compat fix: md0=$(cat /sys/block/md0/md/logical_block_size 2>/dev/null || echo n/a) md1=$(cat /sys/block/md1/md/logical_block_size 2>/dev/null || echo n/a)"
     fi
-    case "${distro:-}:${releasever:-}" in
-    ubuntu:18.04 | ubuntu:20.04 | ubuntu:22.04)
-        mkfs.ext4 -F -O '^orphan_file,^metadata_csum_seed' $ext4_opts /dev/md0 2>/dev/null ||
-            mkfs.ext4 -F $ext4_opts /dev/md0
-        ;;
-    *)
-        mkfs.ext4 -F $ext4_opts /dev/md0
-        ;;
-    esac
+    format_fs ext4 /dev/md0 "$ext4_opts"
     format_fs "$root_fs" /dev/md1 "$ext4_opts"
 
     dev_boot=/dev/md0
@@ -4619,7 +4667,7 @@ create_part() {
                 update_part
                 [ -n "$dev_efi" ] && mkfs.fat "$dev_efi"
                 [ -n "$dev_grub" ] && fill_zero "$dev_grub"
-                mkfs.ext4 -F "$dev_boot"
+                format_fs ext4 "$dev_boot" ""
                 mkfs.ext4 -F "$dev_installer"
             else
                 # 这里的 fs 没有用，最终使用目标系统的格式化工具
@@ -10711,6 +10759,9 @@ trans() {
             esac
             ;;
         raw)
+            if is_use_raid || [ "${root_fs:-ext4}" != ext4 ]; then
+                error_and_exit "raw cloud images do not support --raid or --fs ${root_fs:-ext4}."
+            fi
             # 暂时没用到 raw 格式的云镜像
             dd_raw_with_extract
             resize_after_install_cloud_image
