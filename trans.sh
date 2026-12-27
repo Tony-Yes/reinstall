@@ -3792,6 +3792,7 @@ resolve_raid_disks_from_map() {
             matches=0; match_name=""
             while IFS='|' read -r c_name c_sz c_wwn c_serial c_pt; do
                 [ -n "$sz" ] && [ "$sz" -gt 0 ] 2>/dev/null && [ "$c_sz" != "$sz" ] && continue
+                [ -z "$c_wwn" ] && [ -z "$c_serial" ] && [ -z "$c_pt" ] || continue
                 if [ "$c_name" = "$orig" ]; then matches=$((matches + 1)); match_name=$c_name; fi
             done <"$cands_file"
             [ "$matches" -eq 1 ] && matched_tier=name
@@ -3882,6 +3883,7 @@ validate_raid_disks_cache() {
 $_raw_line
 EOF
         [ -n "$_c_n" ] || { _all_ok=0; break; }
+        [ -n "$_c_wwn" ] || [ -n "$_c_ser" ] || [ -n "$_c_pt" ] || { _all_ok=0; break; }
         case " $_c_seen " in *" $_c_n "*) _all_ok=0; break ;; esac
         [ -b "/dev/$_c_n" ] || { _all_ok=0; break; }
         [ "$(cat "/sys/block/$_c_n/removable" 2>/dev/null || echo 0)" = 0 ] || { _all_ok=0; break; }
@@ -4042,7 +4044,7 @@ run_mkfs_compat() {
         rm -f "$_mk_err"
         return 0
     fi
-    if grep -qiE 'unknown option|invalid option|unrecognized option|illegal option|invalid filesystem option|unknown filesystem feature|unknown feature|invalid feature|bad feature|unsupported feature|unknown suboption|invalid suboption|not a valid.*feature' "$_mk_err" 2>/dev/null; then
+    if grep -qiE 'unknown option|invalid option|unrecognized option|illegal option|invalid filesystem option|unknown filesystem feature|unrecognized filesystem feature|unrecognized runtime feature|unknown feature|unrecognized feature|invalid feature|bad feature|unsupported feature|unknown suboption|invalid suboption|not a valid.*feature' "$_mk_err" 2>/dev/null; then
         echo "[WARN] mkfs compat flag unsupported by tool, falling back: $(head -n1 "$_mk_err")" >&2
         rm -f "$_mk_err"
         return 2

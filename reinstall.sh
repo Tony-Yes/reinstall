@@ -5907,6 +5907,61 @@ prescan_raid_target_opts() {
     done
 }
 
+parse_pass1_opts() {
+    local _all_opts=",$1," _opt1
+    shift
+    OPTS2_ARR=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -h | --help)
+            usage_and_exit
+            ;;
+        -x | --debug)
+            set -x
+            shift
+            ;;
+        --force-cn)
+            # 仅为了方便测试
+            force_cn=1
+            shift
+            ;;
+        --commit)
+            commit=$2
+            shift $(( $# >= 2 ? 2 : $# ))
+            ;;
+        --kexec)
+            if is_in_windows; then
+                error_and_exit "Not supported $1 in Windows."
+            fi
+            use_kexec=1
+            shift
+            ;;
+        --)
+            shift
+            verify_os_name "$@"
+            break
+            ;;
+        --*)
+            _opt1=${1#--}
+            case "$_all_opts" in
+            *,"$_opt1":*)
+                OPTS2_ARR+=("$1" "$2")
+                shift $(( $# >= 2 ? 2 : $# ))
+                ;;
+            *)
+                OPTS2_ARR+=("$1")
+                shift
+                ;;
+            esac
+            ;;
+        *)
+            OPTS2_ARR+=("$1")
+            shift
+            ;;
+        esac
+    done
+}
+
 # 脚本入口
 
 # windows 环境下的额外初始化
@@ -5964,48 +6019,12 @@ fi
 # 第一遍扫描
 # 验证要安装的系统和版本
 # 并处理通用参数
-if ! OPTS1_STR=$(getopt -n $0 -o "h,x" --long "$(get_long_opts)" -- "$@"); then
+_all_long_opts=$(get_long_opts)
+if ! OPTS1_STR=$(getopt -n $0 -o "h,x" --long "$_all_long_opts" -- "$@"); then
     exit 1
 fi
 
-eval set -- "$OPTS1_STR"
-OPTS2_ARR=()
-while true; do
-    case "$1" in
-    -h | --help)
-        usage_and_exit
-        ;;
-    -x | --debug)
-        set -x
-        shift
-        ;;
-    --force-cn)
-        # 仅为了方便测试
-        force_cn=1
-        shift
-        ;;
-    --commit)
-        commit=$2
-        shift 2
-        ;;
-    --kexec)
-        if is_in_windows; then
-            error_and_exit "Not supported $1 in Windows."
-        fi
-        use_kexec=1
-        shift
-        ;;
-    --)
-        shift
-        verify_os_name "$@"
-        break
-        ;;
-    *)
-        OPTS2_ARR+=("$1")
-        shift
-        ;;
-    esac
-done
+eval "parse_pass1_opts \"\$_all_long_opts\" $OPTS1_STR"
 
 # 第二遍扫描
 # 限定为 distro 参数
@@ -6398,6 +6417,9 @@ EOF
         ;;
     --)
         shift
+        if [ $# -gt 0 ]; then
+            error_and_exit "Unexpected extra arguments: $*"
+        fi
         break
         ;;
     *)
