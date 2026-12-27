@@ -3016,20 +3016,23 @@ is_need_boot_vmlinuz() {
 }
 
 get_current_boot_disks() {
-    local _src="" _disks="" _mp
+    local _src="" _disks="" _all_disks="" _mp
     if ! is_in_windows && ! is_in_liveos; then
         for _mp in /boot /; do
             _src=$(mount | awk -v mp="$_mp" '$3==mp && $1 ~ /^\/dev\// {print $1; exit}')
             if [ -n "$_src" ]; then
                 if command -v lsblk >/dev/null 2>&1; then
-                    _disks=$(lsblk -rn --inverse "$_src" 2>/dev/null | grep -w disk | awk '{print $1}' | sort -u)
+                    _disks=$(lsblk -rn --inverse "$_src" 2>/dev/null | grep -w disk | awk '{print $1}')
                 fi
-                [ -n "$_disks" ] && break
+                if [ -n "$_disks" ]; then
+                    _all_disks="${_all_disks}${_all_disks:+
+}${_disks}"
+                fi
             fi
         done
     fi
-    if [ -n "$_disks" ]; then
-        printf '%s\n' "$_disks"
+    if [ -n "$_all_disks" ]; then
+        printf '%s\n' "$_all_disks" | grep . | sort -u
     elif [ -n "$xda" ]; then
         printf '%s\n' "$xda"
     fi
@@ -5862,6 +5865,48 @@ get_long_opts() {
     echo "$opts_str"
 }
 
+prescan_raid_target_opts() {
+    local _long_opts=",$1," _opt _pre_xda
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        --)
+            break
+            ;;
+        --target-disk)
+            _pre_xda=${2##*/dev/}
+            if [ -n "$_pre_xda" ] && [ -b "/dev/$_pre_xda" ]; then
+                xda=$_pre_xda
+                explicit_target_disk=1
+            fi
+            shift $(( $# >= 2 ? 2 : $# ))
+            ;;
+        --raid)
+            _pre_raid=1
+            shift $(( $# >= 2 ? 2 : $# ))
+            ;;
+        --raid-disks)
+            _pre_raid_disks=$2
+            shift $(( $# >= 2 ? 2 : $# ))
+            ;;
+        --*)
+            _opt=${1#--}
+            case "$_long_opts" in
+            *,"$_opt":*)
+                shift $(( $# >= 2 ? 2 : $# ))
+                ;;
+            *)
+                shift
+                ;;
+            esac
+            ;;
+        *)
+            shift
+            ;;
+        esac
+    done
+}
+
 # 脚本入口
 
 # windows 环境下的额外初始化
@@ -5964,10 +6009,11 @@ done
 
 # 第二遍扫描
 # 限定为 distro 参数
+_distro_long_opts=$(get_long_opts "$distro")
 if ! OPTS2_STR=$(
     # reinstall.sh: unrecognized option: --ssh-key     # busybox getopt
     # reinstall.sh: unrecognized option '--ssh-key'    # gnu getopt
-    getopt -n $0 -o "h,x" --long "$(get_long_opts "$distro")" -- "${OPTS2_ARR[@]}" \
+    getopt -n $0 -o "h,x" --long "$_distro_long_opts" -- "${OPTS2_ARR[@]}" \
         2> >(sed "s/unrecognized option/invalid option for $distro/" >&2)
 ); then
     exit 1
@@ -5981,24 +6027,7 @@ fi
 mkdir_clear "$tmp"
 init_basearch
 init_confhome
-for ((_i = 0; _i < ${#OPTS2_ARR[@]}; _i++)); do
-    case "${OPTS2_ARR[_i]}" in
-    --target-disk)
-        if [ -n "${OPTS2_ARR[_i + 1]:-}" ]; then
-            _pre_xda=${OPTS2_ARR[_i + 1]##*/dev/}
-            [ -b "/dev/$_pre_xda" ] && { xda=$_pre_xda; explicit_target_disk=1; }
-        fi
-        ;;
-    --raid)
-        _pre_raid=1
-        ;;
-    --raid-disks)
-        if [ -n "${OPTS2_ARR[_i + 1]:-}" ]; then
-            _pre_raid_disks=${OPTS2_ARR[_i + 1]}
-        fi
-        ;;
-    esac
-done
+eval "prescan_raid_target_opts \"\$_distro_long_opts\" $OPTS2_STR"
 if ! is_use_kexec; then
     init_bootloader_facts
 fi

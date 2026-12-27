@@ -193,10 +193,10 @@ sec_nvram_fail=0
 for sec in $all_disks; do
     sec_disk=${sec##*/}
     [ "$sec_disk" = "$primary_disk" ] && continue
-    sec_total=$((sec_total + 1))
     esp_dev=$(find_esp_part "$sec_disk" || true)
+    [ -n "$esp_dev" ] && [ "$esp_dev" = "$mounted_esp" ] && continue
+    sec_total=$((sec_total + 1))
     [ -n "$esp_dev" ] || { echo "raid-efi-sync.sh: no ESP on /dev/$sec_disk" >&2; continue; }
-    [ "$esp_dev" = "$mounted_esp" ] && continue
     if grep -Fq "$esp_dev " /proc/mounts 2>/dev/null; then
         echo "raid-efi-sync.sh: skipping mounted $esp_dev" >&2
         continue
