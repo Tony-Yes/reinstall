@@ -7320,43 +7320,58 @@ elif [ "$hold" = 1 ]; then
     warn false '**********************************'
 
 elif [ -n "$raid" ]; then
-    warn false '********** RAID 安装警告 / RAID Warning **********'
-    warn false "${method_cn}后会自动开始 RAID 重装 (RAID $raid / FS ${root_fs:-ext4})。"
-    warn false '以下硬盘的所有数据都将被清除，包括所有分区！！！'
     _raid_warn_count=0
+    _raid_warn_lines=()
     if ! is_in_windows; then
         for _rd in $(get_selected_raid_disks); do
             _rd_sz_b=$(( $(cat "/sys/block/$_rd/size" 2>/dev/null || echo 0) * 512 ))
             _rd_sz_gb=$(awk -v b="$_rd_sz_b" 'BEGIN{printf "%.1f GiB", b/1073741824}')
             _rd_model=$(cat "/sys/block/$_rd/device/model" 2>/dev/null | tr -s ' ' | trim || true)
-            warn false "  /dev/$_rd  ${_rd_sz_gb}  ${_rd_model}"
+            _rd_line=$(printf '  %-8s  %8s  %s' "/dev/$_rd" "${_rd_sz_gb}" "${_rd_model}" | sed 's/[[:space:]]*$//')
+            _raid_warn_lines+=("$_rd_line")
             _raid_warn_count=$((_raid_warn_count + 1))
         done
-        if [ -z "$raid_disks" ]; then
-            warn false "共计：$_raid_warn_count 块硬盘（未指定 --raid-disks，默认使用全部符合条件的硬盘）"
-        else
-            warn false "共计：$_raid_warn_count 块硬盘"
-        fi
     else
         _win_list=$(get_windows_raid_disks_info 2>/dev/null || true)
         if [ -n "$_win_list" ]; then
             while IFS='|' read -r _wn _wsz _www _wser _wpt; do
                 [ -n "$_wn" ] || continue
                 _wgb=$(awk -v b="$_wsz" 'BEGIN{printf "%.1f GiB", b/1073741824}')
-                warn false "  $_wn  ${_wgb}  ${_wser:-no-serial}"
+                _rd_line=$(printf '  %-10s  %8s  %s' "$_wn" "${_wgb}" "${_wser:-no-serial}" | sed 's/[[:space:]]*$//')
+                _raid_warn_lines+=("$_rd_line")
                 _raid_warn_count=$((_raid_warn_count + 1))
             done <<<"$_win_list"
-            warn false "共计：$_raid_warn_count 块硬盘（Windows 宿主机默认使用全部符合条件的固定硬盘）"
-        else
-            warn false "目标硬盘：${raid_disks:-ALL eligible physical disks}"
         fi
+    fi
+    warn false '********** 警告 Warning **********'
+    warn false "${method_cn}后会自动开始 RAID 重装（RAID $raid / ${root_fs:-ext4}）。"
+    if [ "$_raid_warn_count" -gt 0 ] && [ -z "$raid_disks" ]; then
+        warn false "这将清除以下全部 $_raid_warn_count 块可用硬盘的所有数据，包括所有分区！！！"
+    elif [ "$_raid_warn_count" -gt 0 ]; then
+        warn false "这将清除以下 $_raid_warn_count 块硬盘的所有数据，包括所有分区！！！"
+    else
+        warn false '这将清除目标 RAID 硬盘的所有数据，包括所有分区！！！'
     fi
     warn false "如果要取消重装，请在重启前运行 \"$reinstall_____ reset\"。"
     warn false
-    warn false "${method_en}will start automatic RAID reinstallation (RAID $raid / FS ${root_fs:-ext4})."
-    warn false 'THIS WILL ERASE ALL DATA ON THE LISTED DISKS, INCLUDING ALL PARTITIONS!!!'
+    warn false "${method_en}will start the automatic RAID reinstallation (RAID $raid / ${root_fs:-ext4})."
+    if [ "$_raid_warn_count" -gt 0 ] && [ -z "$raid_disks" ]; then
+        warn false "THIS WILL ERASE ALL DATA ON ALL $_raid_warn_count ELIGIBLE DISKS BELOW, INCLUDING ALL PARTITIONS!!!"
+    elif [ "$_raid_warn_count" -gt 0 ]; then
+        warn false "THIS WILL ERASE ALL DATA ON THE FOLLOWING $_raid_warn_count DISKS, INCLUDING ALL PARTITIONS!!!"
+    else
+        warn false 'THIS WILL ERASE ALL DATA ON THE TARGET RAID DISKS, INCLUDING ALL PARTITIONS!!!'
+    fi
     warn false "If you want to cancel the reinstallation, run \"$reinstall_____ reset\" before reboot."
-    warn false '**************************************************'
+    warn false
+    if [ "$_raid_warn_count" -gt 0 ]; then
+        for _rl in "${_raid_warn_lines[@]}"; do
+            warn false "$_rl"
+        done
+    else
+        warn false "  ${raid_disks:-ALL eligible physical disks}"
+    fi
+    warn false '**********************************'
 
 else
     warn false '********** 警告 Warning **********'
