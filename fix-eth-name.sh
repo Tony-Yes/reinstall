@@ -238,7 +238,7 @@ fix_ifupdown() {
             elif [[ "$line" = *" dev e"* ]]; then
                 if [ -n "$ethx" ]; then
                     # awk 会去除前面的空格
-                    line=$(echo "$line" | sed -E "s/[^ ]*$/$ethx/")
+                    line=$(echo "$line" | sed -E "s/ dev e[^ ]*/ dev $ethx/")
                 fi
             fi
             if ! $del_this_line; then
@@ -248,6 +248,35 @@ fix_ifupdown() {
 
         mv "$tmp_file" "$file"
     fi
+}
+
+fix_dhcpcd() {
+    file=/etc/dhcpcd.conf
+    tmp_file=$file.tmp
+
+    [ -f "$file" ] && grep -q '^# mac ' "$file" || return 0
+    rm -f "$tmp_file"
+
+    ethx=
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+        "# mac "*)
+            ethx=
+            mac=$(printf '%s\n' "$line" | cut -d' ' -f3)
+            [ -n "$mac" ] && ethx=$(get_ethx_by_mac "$mac") || true
+            continue
+            ;;
+        "interface "*)
+            if [ -n "$ethx" ]; then
+                line="interface $ethx"
+            fi
+            ethx=
+            ;;
+        esac
+        printf '%s\n' "$line" >>"$tmp_file"
+    done <"$file"
+
+    mv "$tmp_file" "$file"
 }
 
 fix_netplan() {
@@ -306,5 +335,6 @@ fix_rh_sysconfig
 fix_suse_sysconfig
 fix_network_manager
 fix_ifupdown
+fix_dhcpcd
 fix_netplan
 fix_systemd_networkd

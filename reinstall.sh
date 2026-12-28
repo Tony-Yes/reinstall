@@ -1050,7 +1050,7 @@ detect_web_log_ips() {
     fi
     if [ -z "$_web_log_ipv4" ] && is_have_cmd curl; then
         for _u in https://api.ip.sb/ip https://ifconfig.co/ip https://icanhazip.com; do
-            _c=$(_web_ip_curl -4 -fsS --connect-timeout 2 --max-time 3 "$_u" 2>/dev/null | tr -d '[:space:]' || true)
+            _c=$(_web_ip_curl -4 -fsS --connect-timeout 2 --max-time 3 "$_u" 2>/dev/null | tr -d ' \t\r\n' || true)
             if is_public_ipv4 "$_c"; then
                 _web_log_ipv4=$_c
                 break
@@ -1059,7 +1059,7 @@ detect_web_log_ips() {
     fi
     if [ -z "$_web_log_ipv4" ] && [ -z "$_web_log_ipv6" ] && is_have_cmd curl; then
         for _u in https://api.ip.sb/ip https://ifconfig.co/ip https://icanhazip.com; do
-            _c=$(_web_ip_curl -6 -fsS --connect-timeout 2 --max-time 3 "$_u" 2>/dev/null | tr -d '[:space:]' || true)
+            _c=$(_web_ip_curl -6 -fsS --connect-timeout 2 --max-time 3 "$_u" 2>/dev/null | tr -d ' \t\r\n' || true)
             if is_public_ipv6 "$_c"; then
                 _web_log_ipv6=$_c
                 break
@@ -3503,7 +3503,7 @@ get_raid_disk_identity() {
         [ -z "$serial" ] && [ -r "$f" ] && serial=$(head -n1 "$f" 2>/dev/null | tr -d '| \r' || true)
     done
     if [ -z "$serial" ] && [ -r "/sys/block/$name/device/vpd_pg80" ]; then
-        serial=$(dd if="/sys/block/$name/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd '[:alnum:]_.-' || true)
+        serial=$(dd if="/sys/block/$name/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd 'A-Za-z0-9_.-' || true)
     fi
     if [ -z "$serial" ] && [ -n "$uprop" ]; then
         serial=$(printf '%s\n' "$uprop" | awk -F= '/^ID_SCSI_SERIAL=/{print $2; exit}' | tr -d '| \r')

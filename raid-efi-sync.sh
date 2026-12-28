@@ -161,13 +161,13 @@ detect_efi_loader() {
         "EFI/BOOT/BOOTAA64.EFI" \
         "EFI/boot/bootaa64.efi"; do
         if [ -f "$efi_src/$rel" ]; then
-            printf '\\%s' "$(echo "$rel" | tr '/' '\\')"
+            printf '\\%s' "$(printf '%s\n' "$rel" | tr '/' '\\')"
             return 0
         fi
     done
     found_efi=$(find "$efi_src" -maxdepth 3 -type f -iname '*.efi' 2>/dev/null | head -n1 || true)
     if [ -n "$found_efi" ]; then
-        printf '\\%s' "$(echo "${found_efi#"${efi_src%/}/"}" | tr '/' '\\')"
+        printf '\\%s' "$(printf '%s\n' "${found_efi#"${efi_src%/}/"}" | tr '/' '\\')"
         return 0
     fi
     return 1
@@ -218,7 +218,7 @@ for sec in $all_disks; do
     sync_ok=0
     if mount -t vfat "$esp_dev" "$mnt_tmp" 2>/dev/null || mount "$esp_dev" "$mnt_tmp"; then
         if cp -r "$efi_src/." "$mnt_tmp/"; then
-            loader_rel=$(echo "$loader" | sed 's|^\\||' | tr '\\' '/')
+            loader_rel=$(printf '%s\n' "$loader" | sed 's|^\\||' | tr '\\' '/')
             if [ -n "$loader_rel" ] && [ -s "$mnt_tmp/$loader_rel" ]; then
                 sync_ok=1
             else

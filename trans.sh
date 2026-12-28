@@ -1307,6 +1307,12 @@ auto lo
 iface lo inet loopback
 EOF
 
+    is_dhcpcd_ifupdown=false
+    if { [ "$distro" = debian ] && [ "${releasever:-0}" -ge 13 ] 2>/dev/null; } ||
+        [ "$distro" = kali ]; then
+        is_dhcpcd_ifupdown=true
+    fi
+
     # ethx
     for ethx in $(get_eths); do
         mode=auto
@@ -1375,21 +1381,27 @@ EOF
 
         # ipv6
         has_ipv6_iface=false
+        force_disable_ra=false
         if is_slaac; then
-            echo "iface $ethx inet6 auto" >>$conf_file
-            has_ipv6_iface=true
+            # debian 13+ / kali 的 ifupdown + dhcpcd-base 下，iface inet dhcp 已启动双栈 dhcpcd
+            # 再写 inet6 auto 会与 dhcpcd 抢地址/路由导致启动失败
+            if ! { $is_dhcpcd_ifupdown && is_dhcpv4; }; then
+                echo "iface $ethx inet6 auto" >>$conf_file
+                has_ipv6_iface=true
+            fi
         elif is_dhcpv6; then
             # debian 13 使用 ifupdown + dhcpcd-base
-            # inet/inet6 都配置成 dhcp 时，重启后 dhcpv4 会丢失
-            # 手动 systemctl restart networking 后正常
-            # 删除 dhcpcd-base 安装 isc-dhcp-client（类似 debian 12 升级到 13），轮到 dhcpv6 丢失
-            if { [ "$distro" = debian ] && [ "$releasever" -ge 13 ]; } ||
-                [ "$distro" = kali ]; then
+            # 同网卡 IPv4 DHCP + IPv6 DHCP/SLAAC 时，仅保留 inet dhcp 交由双栈 dhcpcd 处理
+            # 仅 IPv6 或静态 IPv4 + DHCPv6 时，使用 inet6 auto
+            if $is_dhcpcd_ifupdown && is_dhcpv4; then
+                :
+            elif $is_dhcpcd_ifupdown; then
                 echo "iface $ethx inet6 auto" >>$conf_file
+                has_ipv6_iface=true
             else
                 echo "iface $ethx inet6 dhcp" >>$conf_file
+                has_ipv6_iface=true
             fi
-            has_ipv6_iface=true
         elif is_staticv6; then
             get_netconf_to ipv6_addr
             get_netconf_to ipv6_gateway
@@ -1399,6 +1411,13 @@ iface $ethx inet6 static
     gateway $ipv6_gateway
 EOF
             has_ipv6_iface=true
+            if $is_dhcpcd_ifupdown && is_dhcpv4; then
+                cat <<EOF >>$conf_file
+    pre-up ip -6 addr flush scope global dev $ethx
+    pre-up ip -6 route flush default dev $ethx
+EOF
+                force_disable_ra=true
+            fi
             # debian 9
             # ipv4 支持静态 onlink 网关
             # ipv6 不支持静态 onlink 网关，需使用 post-up 添加，未测试动态
@@ -1436,7 +1455,7 @@ EOF
         fi
         # dns
         # 有 ipv6 但需设置 dns 的情况
-        if should_add_ipv6_static_dns; then
+        if $has_ipv6_iface && should_add_ipv6_static_dns; then
             for dns in $(get_current_dns 6); do
                 cat <<EOF >>$conf_file
     dns-nameserver $dns
@@ -1445,7 +1464,7 @@ EOF
         fi
 
         # 禁用 ra
-        if should_disable_accept_ra; then
+        if should_disable_accept_ra || $force_disable_ra; then
             if [ "$distro" = alpine ]; then
                 cat <<EOF >>$conf_file
     pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/accept_ra
@@ -1458,7 +1477,7 @@ EOF
         fi
 
         # 禁用 autoconf
-        if should_disable_autoconf; then
+        if should_disable_autoconf || $force_disable_ra; then
             if [ "$distro" = alpine ]; then
                 cat <<EOF >>$conf_file
     pre-up echo 0 >/proc/sys/net/ipv6/conf/$ethx/autoconf
@@ -2466,7 +2485,7 @@ EOF
     show_nixos_config
 
     # 安装系统
-    nixos-install --root /os --no-root-passwd -j $threads || nixos-install --root /os --no-root-passwd -j 1
+    nixos-install --root /os --no-root-passwd -j "$threads" || nixos-install --root /os --no-root-passwd -j 1
 
     if is_efi && is_use_raid; then
         sync_raid_efi_trans /os efi nixos
@@ -2651,6 +2670,50 @@ apply_user_dns_for_dhcp_client() {
                 cat "$os_dir/etc/dhcp/dhclient.conf"
             } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
                 mv "$os_dir/etc/dhcp/dhclient.conf.new" "$os_dir/etc/dhcp/dhclient.conf"
+        fi
+    fi
+}
+
+# Debian 13+ / Kali 下，如果同网卡同时存在 inet dhcp 与 inet6 static/manual，
+# 在 /etc/dhcpcd.conf 末尾对该网卡写入 noipv6，避免双栈 dhcpcd 与静态 IPv6 冲突
+disable_dhcpcd_ipv6_for_static_ifaces() {
+    local os_dir=$1
+    local if_file="$os_dir/etc/network/interfaces"
+    local dc_file="$os_dir/etc/dhcpcd.conf"
+    [ -f "$dc_file" ] && [ -f "$if_file" ] || return 0
+    local _cur_if="" _cur_mac="" _pending_mac="" _has_v4_dhcp=0 _has_v6_static=0 _line
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+        "# mac "*)
+            _pending_mac=$(printf '%s\n' "$_line" | cut -d' ' -f3)
+            ;;
+        "auto "* | "allow-hotplug "*)
+            if [ -n "$_cur_if" ] && [ "$_cur_if" != lo ] && [ "$_has_v4_dhcp" = 1 ] && [ "$_has_v6_static" = 1 ]; then
+                if ! grep -Fqx "interface $_cur_if" "$dc_file"; then
+                    printf '\n' >>"$dc_file"
+                    [ -n "$_cur_mac" ] && printf '# mac %s\n' "$_cur_mac" >>"$dc_file"
+                    printf 'interface %s\nnoipv6\n' "$_cur_if" >>"$dc_file"
+                fi
+            fi
+            _cur_if=$(printf '%s\n' "$_line" | cut -d' ' -f2)
+            _cur_mac=$_pending_mac
+            _pending_mac=""
+            _has_v4_dhcp=0
+            _has_v6_static=0
+            ;;
+        "iface "*" inet dhcp" | "iface "*" inet dhcp "*)
+            _has_v4_dhcp=1
+            ;;
+        "iface "*" inet6 static" | "iface "*" inet6 static "* | "iface "*" inet6 manual" | "iface "*" inet6 manual "*)
+            _has_v6_static=1
+            ;;
+        esac
+    done <"$if_file"
+    if [ -n "$_cur_if" ] && [ "$_cur_if" != lo ] && [ "$_has_v4_dhcp" = 1 ] && [ "$_has_v6_static" = 1 ]; then
+        if ! grep -Fqx "interface $_cur_if" "$dc_file"; then
+            printf '\n' >>"$dc_file"
+            [ -n "$_cur_mac" ] && printf '# mac %s\n' "$_cur_mac" >>"$dc_file"
+            printf 'interface %s\nnoipv6\n' "$_cur_if" >>"$dc_file"
         fi
     fi
 }
@@ -3717,7 +3780,7 @@ resolve_raid_disks_from_map() {
             [ -z "$c_serial" ] && [ -r "$f" ] && c_serial=$(head -n1 "$f" 2>/dev/null | tr -d '| \r' || true)
         done
         if [ -z "$c_serial" ] && [ -r "$cand/device/vpd_pg80" ]; then
-            c_serial=$(dd if="$cand/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd '[:alnum:]_.-' || true)
+            c_serial=$(dd if="$cand/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd 'A-Za-z0-9_.-' || true)
         fi
         if [ -z "$c_serial" ] && [ -n "$uprop" ]; then
             c_serial=$(printf '%s\n' "$uprop" | awk -F= '/^ID_SCSI_SERIAL=/{print $2; exit}' | tr -d '| \r')
@@ -3825,7 +3888,7 @@ probe_disk_wwn_serial_ptuuid() {
     for _f in "/sys/block/$_pd/serial" "/sys/block/$_pd/device/serial"; do
         [ -z "$_pser" ] && [ -r "$_f" ] && _pser=$(head -n1 "$_f" 2>/dev/null | tr -d '| \r' || true)
     done
-    [ -z "$_pser" ] && [ -r "/sys/block/$_pd/device/vpd_pg80" ] && _pser=$(dd if="/sys/block/$_pd/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd '[:alnum:]_.-' || true)
+    [ -z "$_pser" ] && [ -r "/sys/block/$_pd/device/vpd_pg80" ] && _pser=$(dd if="/sys/block/$_pd/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -cd 'A-Za-z0-9_.-' || true)
     if [ -z "$_pser" ] && [ -n "$_uprop" ]; then
         _pser=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_SCSI_SERIAL=/{print $2; exit}' | tr -d '| \r')
         [ -z "$_pser" ] && _pser=$(printf '%s\n' "$_uprop" | awk -F= '/^ID_SERIAL_SHORT=/{print $2; exit}' | tr -d '| \r')
@@ -5834,6 +5897,7 @@ EOF
         # 动态时使用了 isc-dhcp-client 支持自动更新 resolv.conf
         # 另外 debian iso 不会安装 rdnssd
         apply_user_dns_for_dhcp_client $os_dir
+        disable_dhcpcd_ipv6_for_static_ifaces $os_dir
         keep_now_resolv_conf $os_dir
     fi
 

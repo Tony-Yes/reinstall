@@ -446,6 +446,20 @@ flush_ipv6_config() {
     flush_ipv6_dns
 }
 
+wait_ipv6_link_local() {
+    # 等待 link-local (fe80::) 完成 DAD，避免 dhcp6c/udhcpc6 报 Cannot assign requested address
+    [ -d "/proc/sys/net/ipv6/conf/$ethx" ] || return 0
+    [ "$(cat "/proc/sys/net/ipv6/conf/$ethx/disable_ipv6" 2>/dev/null)" = 1 ] && return 0
+    for _ in 1 2 3 4 5; do
+        if ip -6 addr show scope link dev "$ethx" 2>/dev/null | grep -q 'inet6' &&
+            ! ip -6 addr show scope link dev "$ethx" 2>/dev/null | grep -q 'tentative'; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 0
+}
+
 for i in $(seq 20); do
     if ethx=$(get_ethx); then
         break
@@ -495,6 +509,7 @@ interface $ethx {
 id-assoc na 0 {
 };
 EOF
+    wait_ipv6_link_local
     dhcp6c -c /var/lib/netcfg/dhcp6c.conf "$ethx" || true
     sleep $DHCP_TIMEOUT # 等待获取 ip 和写入 dns
     # kill-all-dhcp
@@ -513,6 +528,7 @@ else
     case "$method" in
     udhcpc)
         timeout $DHCP_TIMEOUT udhcpc -i "$ethx" -f -q -n || true
+        wait_ipv6_link_local
         timeout $DHCP_TIMEOUT udhcpc6 -i "$ethx" -f -q -n || true
         sleep $DNS_FILE_TIMEOUT # 好像不用等待写入 dns，但是以防万一
         ;;
