@@ -2485,6 +2485,7 @@ EOF
     show_nixos_config
 
     # 安装系统
+    # 第一次运行可能遇到 Bus error 或低内存 OOM，失败后降为 -j 1 重试
     nixos-install --root /os --no-root-passwd -j "$threads" || nixos-install --root /os --no-root-passwd -j 1
 
     if is_efi && is_use_raid; then
